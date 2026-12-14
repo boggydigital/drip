@@ -1,4 +1,4 @@
-package drip
+package main
 
 import (
 	"context"
@@ -296,7 +296,7 @@ func getPartialDownloadFile(dstPath string, resp *http.Response) (*os.File, erro
 }
 
 func downloadRequest(partialDownloadFile *os.File, resp *http.Response) (*http.Request, error) {
-
+	return nil, nil
 }
 
 func main() {
