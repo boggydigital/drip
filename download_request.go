@@ -1,0 +1,74 @@
+package drip
+
+import (
+	"net/http"
+	"net/url"
+	"path/filepath"
+	"time"
+)
+
+// DownloadRequest describes one download. The zero value is invalid: Url is
+// required.
+type DownloadRequest struct {
+	// Url is the Url to download. Required; must use the http or https scheme.
+	Url string
+	// TargetDir is the directory for the final file. "" means the current
+	// working directory. It is created, with parents, when missing.
+	TargetDir string
+	// TargetFilename is the final file name. "" resolves it from the response
+	// (Content-Disposition, then the Url path).
+	TargetFilename string
+	// Etag is a validator from an earlier attempt. "" means not provided.
+	Etag string
+	// LastModified is a validator from an earlier attempt. The zero value
+	// means not provided.
+	LastModified time.Time
+	// EstimatedSize is consumer-supplied TotalBytes estimate.
+	EstimatedSize int64
+	// BlockSize is the read granularity of the transfer: the number of bytes
+	// requested per io.CopyN call. 0 means the default of 1 MiB.
+	BlockSize int64
+	// Client is used for the probe and the transfer. nil means the
+	// library default client.
+	Client *http.Client
+	// Header is sent with every request drip makes. Values reach only the
+	// Url's initial host, never redirect targets on other hosts.
+	Header http.Header
+	// Force skips every freshness and resume check: the download always
+	// starts from offset 0 and overwrites the final file.
+	Force bool
+}
+
+// validateRequestShape performs the pure shape checks that Download runs over
+// every request before launching any download, so an invalid request is
+// reported with its index and consumes no concurrency slot. It touches no
+// filesystem or network state.
+func validateRequestShape(req *DownloadRequest) error {
+
+	u, err := url.Parse(req.Url)
+	if err != nil {
+		return ErrUrlUnparsable(req.Url, err)
+	}
+
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return ErrUrlSchemeInvalid(u.Scheme)
+	}
+
+	if u.Host == "" {
+		return ErrUrlHostEmpty(req.Url)
+	}
+
+	if req.TargetFilename != "" && !filepath.IsLocal(req.TargetFilename) {
+		return ErrTargetNameInvalid(req.TargetFilename)
+	}
+
+	if req.BlockSize < 0 {
+		return ErrBlockSizeNegative
+	}
+
+	if req.EstimatedSize < 0 {
+		return ErrEstimatedSizeNegative
+	}
+
+	return nil
+}

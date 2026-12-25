@@ -1,0 +1,1645 @@
+package drip
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// ---------------------------------------------------------------- helpers
+
+// writeRecorder collects response-write errors so tests can assert on them
+// instead of dropping them.
+type writeRecorder struct {
+	mu   sync.Mutex
+	errs []error
+}
+
+func (rec *writeRecorder) write(r *http.Request, w http.ResponseWriter, b []byte) {
+
+	if _, err := w.Write(b); err != nil {
+		if r.Context().Err() != nil {
+			return // client gone; expected on cancellation or early break
+		}
+
+		rec.mu.Lock()
+		rec.errs = append(rec.errs, err)
+		rec.mu.Unlock()
+	}
+}
+
+func (rec *writeRecorder) check(t *testing.T) {
+
+	t.Helper()
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+
+	for _, err := range rec.errs {
+		t.Errorf("response write error: %v", err)
+	}
+}
+
+// rangeHandler serves fixed content with optional range support, validators,
+// a probe-416 mode, and a request hook.
+type rangeHandler struct {
+	writeRecorder
+	mu        sync.Mutex
+	content   []byte
+	etag      string
+	lastMod   time.Time
+	noRange   bool
+	probe416  bool
+	onRequest func(r *http.Request)
+}
+
+func (h *rangeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+
+	if h.onRequest != nil {
+		h.onRequest(r)
+	}
+
+	h.mu.Lock()
+	content, etag, lastMod, noRange, probe416 := h.content, h.etag, h.lastMod, h.noRange, h.probe416
+	h.mu.Unlock()
+
+	if !lastMod.IsZero() {
+		w.Header().Set("Last-Modified", lastMod.UTC().Format(http.TimeFormat))
+	}
+
+	if etag != "" {
+		w.Header().Set("ETag", etag)
+	}
+
+	rangeHdr := r.Header.Get("Range")
+
+	if probe416 && rangeHdr == "bytes=0-0" {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", len(content)))
+		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		return
+	}
+
+	start, hasRange := parseTestRange(rangeHdr)
+
+	if !hasRange || noRange {
+		h.serveFull(r, w, content)
+		return
+	}
+
+	if start >= int64(len(content)) {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", len(content)))
+		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		return
+	}
+
+	if ir := r.Header.Get("If-Range"); ir != "" {
+		matches := (etag != "" && ir == etag) ||
+			(!lastMod.IsZero() && ir == lastMod.UTC().Format(http.TimeFormat))
+
+		if !matches {
+			h.serveFull(r, w, content)
+			return
+		}
+	}
+
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, len(content)-1, len(content)))
+	w.Header().Set("Content-Length", strconv.Itoa(len(content)-int(start)))
+	w.WriteHeader(http.StatusPartialContent)
+	h.write(r, w, content[start:])
+}
+
+func (h *rangeHandler) serveFull(r *http.Request, w http.ResponseWriter, content []byte) {
+	w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+	w.WriteHeader(http.StatusOK)
+	h.write(r, w, content)
+}
+
+func parseTestRange(hdr string) (int64, bool) {
+	if !strings.HasPrefix(hdr, "bytes=") {
+		return 0, false
+	}
+	spec := strings.TrimPrefix(hdr, "bytes=")
+	i := strings.Index(spec, "-")
+	if i <= 0 {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(spec[:i], 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+// headerRecorder captures values from transfer requests (requests whose
+// Range header is not the probe's).
+type headerRecorder struct {
+	mu      sync.Mutex
+	count   int
+	rng     string
+	ifRange string
+}
+
+func (rec *headerRecorder) note(r *http.Request) {
+
+	rh := r.Header.Get("Range")
+
+	if rh == "" || rh == "bytes=0-0" {
+		return
+	}
+
+	rec.mu.Lock()
+	rec.count++
+	rec.rng = rh
+	rec.ifRange = r.Header.Get("If-Range")
+	rec.mu.Unlock()
+}
+
+func (rec *headerRecorder) get() (int, string, string) {
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+
+	return rec.count, rec.rng, rec.ifRange
+}
+
+func newTestServer(t *testing.T, h *rangeHandler) *httptest.Server {
+
+	t.Helper()
+
+	srv := httptest.NewServer(h)
+
+	t.Cleanup(srv.Close)
+
+	t.Cleanup(func() { h.check(t) })
+
+	return srv
+}
+
+// collect runs a single-download batch and returns its events. Timing-
+// dependent batch-aggregate DetDownloading events are filtered out so
+// sequence and index assertions stay deterministic.
+func collect(t *testing.T, ctx context.Context, req DownloadRequest, opts ...DownloadOption) []DownloadEvent {
+
+	t.Helper()
+
+	var events []DownloadEvent
+
+	for ev := range Download(ctx, []DownloadRequest{req}, opts...) {
+		if ev.Type == DetDownloading {
+			continue
+		}
+
+		events = append(events, ev)
+	}
+
+	return events
+}
+
+func statusNames(events []DownloadEvent) []DownloadEventType {
+
+	names := make([]DownloadEventType, len(events))
+
+	for i, ev := range events {
+		names[i] = ev.Type
+	}
+
+	return names
+}
+
+// wantStatuses compares the per-download event statuses, ignoring the
+// timing-dependent batch-aggregate DetDownloading events.
+func wantStatuses(t *testing.T, events []DownloadEvent, want ...DownloadEventType) {
+
+	t.Helper()
+
+	var got []DownloadEventType
+
+	for _, ev := range events {
+		if ev.Type == DetDownloading {
+			continue
+		}
+
+		got = append(got, ev.Type)
+	}
+
+	if len(got) != len(want) {
+		t.Fatalf("got %d events %v, want %d %v", len(got), got, len(want), want)
+	}
+
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got statuses %v, want %v", got, want)
+		}
+	}
+}
+
+func isTerminal(s DownloadEventType) bool {
+	switch s {
+	case DetCompleted, DetValidFileExists, DetExistsUnverified, DetError:
+		return true
+	}
+	return false
+}
+
+// ---------------------------------------------------------------- scenarios
+
+func TestDownloadFresh(t *testing.T) {
+
+	content := bytes.Repeat([]byte("x"), 1000)
+
+	lastMod := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+
+	h := &rangeHandler{content: content, etag: `"v1"`, lastMod: lastMod}
+
+	h.onRequest = func(r *http.Request) {
+		if r.Header.Get("Range") == "bytes=0-0" {
+			if r.Header.Get("Accept-Encoding") != "identity" {
+				t.Errorf("probe Accept-Encoding = %q, want identity", r.Header.Get("Accept-Encoding"))
+			}
+		}
+	}
+
+	srv := newTestServer(t, h)
+
+	dir := t.TempDir()
+
+	events := collect(t, context.Background(), DownloadRequest{
+		Url:       srv.URL + "/data.bin",
+		TargetDir: dir,
+		BlockSize: 300,
+	})
+
+	wantStatuses(t, events, DetResolving, DetResolved, DetStarting, DetCompleted)
+
+	// The request pointer is stable across the run.
+	for _, ev := range events {
+		if ev.Request != events[0].Request {
+			t.Fatal("event Request pointer varies within a run")
+		}
+	}
+
+	resolved := events[1]
+
+	if resolved.Response == nil {
+		t.Fatal("resolved event has no response")
+	}
+
+	resp := resolved.Response
+
+	if resp.Etag != `"v1"` {
+		t.Errorf("response etag = %q", resp.Etag)
+	}
+
+	if !resp.LastModified.Equal(lastMod) {
+		t.Errorf("response last-modified = %v", resp.LastModified)
+	}
+
+	if resp.Url != srv.URL+"/data.bin" {
+		t.Errorf("response url = %q", resp.Url)
+	}
+
+	if resolved.TotalBytes != 1000 {
+		t.Errorf("total bytes = %d", resolved.TotalBytes)
+	}
+
+	finalPath := filepath.Join(dir, "data.bin")
+
+	data, err := os.ReadFile(finalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(data, content) {
+		t.Fatal("content mismatch")
+	}
+
+	if _, err := os.Stat(finalPath + partialExt); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("partial still exists: %v", err)
+	}
+
+	st, err := os.Stat(finalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !st.ModTime().Truncate(time.Second).Equal(lastMod) {
+		t.Errorf("mtime = %v, want %v", st.ModTime(), lastMod)
+	}
+}
+
+func TestDownloadUpToDate(t *testing.T) {
+
+	content := []byte("hello world")
+
+	h := &rangeHandler{content: content, etag: `"v1"`}
+
+	var requests atomic.Int32
+
+	h.onRequest = func(r *http.Request) { requests.Add(1) }
+
+	srv := newTestServer(t, h)
+
+	dir := t.TempDir()
+
+	finalPath := filepath.Join(dir, "data.bin")
+
+	if err := os.WriteFile(finalPath, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// A stale partial must be deleted.
+	staleTemp := finalPath + partialExt
+
+	if err := os.WriteFile(staleTemp, []byte("stale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	events := collect(t, context.Background(), DownloadRequest{
+		Url:       srv.URL + "/data.bin",
+		TargetDir: dir,
+		Etag:      `"v1"`,
+	})
+
+	wantStatuses(t, events, DetResolving, DetResolved, DetValidFileExists)
+
+	if events[2].DownloadedBytes != int64(len(content)) {
+		t.Errorf("uptodate downloaded = %d", events[2].DownloadedBytes)
+	}
+
+	if requests.Load() != 1 {
+		t.Errorf("server saw %d requests, want 1 (probe only)", requests.Load())
+	}
+
+	if _, err := os.Stat(staleTemp); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("stale partial not deleted: %v", err)
+	}
+}
+
+func TestDownloadUpToDateViaLastModified(t *testing.T) {
+
+	content := []byte("hello world")
+
+	lastMod := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+
+	h := &rangeHandler{content: content, lastMod: lastMod} // no etag
+
+	srv := newTestServer(t, h)
+
+	dir := t.TempDir()
+
+	finalPath := filepath.Join(dir, "data.bin")
+
+	if err := os.WriteFile(finalPath, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chtimes(finalPath, lastMod, lastMod); err != nil {
+		t.Fatal(err)
+	}
+
+	events := collect(t, context.Background(), DownloadRequest{
+		Url:       srv.URL + "/data.bin",
+		TargetDir: dir,
+	})
+
+	wantStatuses(t, events, DetResolving, DetResolved, DetValidFileExists)
+}
+
+func TestDownloadSizeOnlyIsUnverified(t *testing.T) {
+
+	content := []byte("hello world")
+
+	h := &rangeHandler{content: content} // no validators
+
+	srv := newTestServer(t, h)
+
+	dir := t.TempDir()
+
+	finalPath := filepath.Join(dir, "data.bin")
+
+	if err := os.WriteFile(finalPath, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	events := collect(t, context.Background(), DownloadRequest{
+		Url:       srv.URL + "/data.bin",
+		TargetDir: dir,
+	})
+
+	// Size alone is not evidence of identity (question #27).
+	wantStatuses(t, events, DetResolving, DetResolved, DetExistsUnverified)
+}
+
+func TestDownloadStale(t *testing.T) {
+
+	h := &rangeHandler{content: []byte("new content here"), etag: `"v2"`}
+
+	srv := newTestServer(t, h)
+
+	dir := t.TempDir()
+
+	finalPath := filepath.Join(dir, "data.bin")
+
+	if err := os.WriteFile(finalPath, []byte("old content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	events := collect(t, context.Background(), DownloadRequest{
+		Url:       srv.URL + "/data.bin",
+		TargetDir: dir,
+		Etag:      `"v1"`, // caller's stale validator
+	})
+
+	wantStatuses(t, events, DetResolving, DetResolved, DetStarting, DetCompleted)
+
+	data, err := os.ReadFile(finalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if string(data) != "new content here" {
+		t.Errorf("content = %q", data)
+	}
+}
+
+func TestDownloadForce(t *testing.T) {
+
+	content := []byte("force me")
+
+	h := &rangeHandler{content: content, etag: `"v1"`}
+
+	srv := newTestServer(t, h)
+
+	dir := t.TempDir()
+
+	finalPath := filepath.Join(dir, "data.bin")
+
+	if err := os.WriteFile(finalPath, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	events := collect(t, context.Background(), DownloadRequest{
+		Url:       srv.URL + "/data.bin",
+		TargetDir: dir,
+		Etag:      `"v1"`,
+		Force:     true,
+	})
+
+	wantStatuses(t, events, DetResolving, DetResolved, DetStarting, DetCompleted)
+}
+
+func TestDownloadResume(t *testing.T) {
+
+	content := bytes.Repeat([]byte("abcdefghij"), 10) // 100 bytes
+
+	h := &rangeHandler{content: content, etag: `"v1"`}
+
+	rec := &headerRecorder{}
+
+	h.onRequest = rec.note
+
+	srv := newTestServer(t, h)
+
+	dir := t.TempDir()
+
+	finalPath := filepath.Join(dir, "data.bin")
+
+	if err := os.WriteFile(finalPath+partialExt, content[:40], 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	events := collect(t, context.Background(), DownloadRequest{
+		Url:       srv.URL + "/data.bin",
+		TargetDir: dir,
+		Etag:      `"v1"`,
+		BlockSize: 30,
+	})
+
+	wantStatuses(t, events, DetResolving, DetResolved, DetResuming, DetCompleted)
+
+	if events[2].DownloadedBytes != 40 {
+		t.Errorf("resuming downloaded = %d, want 40", events[2].DownloadedBytes)
+	}
+
+	count, rng, ifRange := rec.get()
+
+	if count != 1 || rng != "bytes=40-" || ifRange != `"v1"` {
+		t.Errorf("transfer sent count=%d range=%q if-range=%q", count, rng, ifRange)
+	}
+
+	data, err := os.ReadFile(finalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(data, content) {
+		t.Fatal("resumed content mismatch")
+	}
+}
+
+func TestDownloadResumeNoValidator(t *testing.T) {
+
+	content := bytes.Repeat([]byte("z"), 100)
+
+	h := &rangeHandler{content: content, etag: `"v1"`}
+
+	rec := &headerRecorder{}
+
+	h.onRequest = rec.note
+
+	srv := newTestServer(t, h)
+
+	dir := t.TempDir()
+
+	finalPath := filepath.Join(dir, "data.bin")
+
+	if err := os.WriteFile(finalPath+partialExt, content[:40], 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	events := collect(t, context.Background(), DownloadRequest{
+		Url:       srv.URL + "/data.bin",
+		TargetDir: dir,
+		BlockSize: 50,
+	})
+
+	// No caller validator: the partial is not resumable; restart from zero.
+	wantStatuses(t, events, DetResolving, DetResolved, DetStarting, DetCompleted)
+
+	if events[2].DownloadedBytes != 0 {
+		t.Errorf("starting downloaded = %d, want 0", events[2].DownloadedBytes)
+	}
+
+	count, rng, _ := rec.get()
+
+	if count != 0 || rng != "" {
+		t.Errorf("transfer recorded count=%d range=%q", count, rng)
+	}
+
+	data, err := os.ReadFile(finalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(data, content) {
+		t.Fatal("content mismatch")
+	}
+}
+
+func TestDownloadResumeServerChanged(t *testing.T) {
+
+	content := bytes.Repeat([]byte("q"), 100)
+
+	h := &rangeHandler{content: content, etag: `"v1"`}
+
+	rec := &headerRecorder{}
+
+	h.onRequest = func(r *http.Request) {
+		rec.note(r)
+
+		// Simulate the file changing between probe and transfer: on the
+		// transfer request, flip the server's Etag so the caller's
+		// If-Range no longer matches.
+		if rh := r.Header.Get("Range"); rh != "" && rh != "bytes=0-0" {
+			h.mu.Lock()
+			h.etag = `"v2"`
+			h.mu.Unlock()
+		}
+	}
+
+	srv := newTestServer(t, h)
+
+	dir := t.TempDir()
+
+	finalPath := filepath.Join(dir, "data.bin")
+
+	if err := os.WriteFile(finalPath+partialExt, content[:40], 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	events := collect(t, context.Background(), DownloadRequest{
+		Url:       srv.URL + "/data.bin",
+		TargetDir: dir,
+		Etag:      `"v1"`,
+		BlockSize: 50,
+	})
+
+	wantStatuses(t, events, DetResolving, DetResolved, DetResuming, DetRestarting, DetCompleted)
+
+	restart := events[3]
+
+	if restart.DownloadedBytes != 0 {
+		t.Errorf("restarting downloaded = %d", restart.DownloadedBytes)
+	}
+
+	if restart.Response == nil || restart.Response.Etag != `"v2"` {
+		t.Errorf("restarting response = %+v", restart.Response)
+	}
+
+	_, rng, ifRange := rec.get()
+
+	if rng != "bytes=40-" || ifRange != `"v1"` {
+		t.Errorf("transfer sent range=%q if-range=%q", rng, ifRange)
+	}
+
+	data, err := os.ReadFile(finalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(data, content) {
+		t.Fatal("content mismatch")
+	}
+}
+
+func TestDownloadPartialOversized(t *testing.T) {
+
+	content := bytes.Repeat([]byte("o"), 50)
+
+	h := &rangeHandler{content: content, etag: `"v1"`}
+
+	srv := newTestServer(t, h)
+
+	dir := t.TempDir()
+
+	finalPath := filepath.Join(dir, "data.bin")
+
+	if err := os.WriteFile(finalPath+partialExt, bytes.Repeat([]byte("x"), 80), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	events := collect(t, context.Background(), DownloadRequest{
+		Url:       srv.URL + "/data.bin",
+		TargetDir: dir,
+		Etag:      `"v1"`,
+		BlockSize: 25,
+	})
+
+	wantStatuses(t, events, DetResolving, DetResolved, DetStarting, DetCompleted)
+
+	data, err := os.ReadFile(finalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(data, content) {
+		t.Fatal("content mismatch")
+	}
+}
+
+func TestDownloadEmptyFile(t *testing.T) {
+
+	h := &rangeHandler{content: nil, etag: `"v0"`}
+
+	srv := newTestServer(t, h)
+
+	dir := t.TempDir()
+
+	events := collect(t, context.Background(), DownloadRequest{
+		Url:       srv.URL + "/empty.bin",
+		TargetDir: dir,
+	})
+
+	// Probe 416 bytes */0: empty file, no transfer needed.
+	wantStatuses(t, events, DetResolving, DetResolved, DetStarting, DetCompleted)
+
+	if events[1].TotalBytes != 0 {
+		t.Errorf("total = %d, want 0", events[1].TotalBytes)
+	}
+
+	st, err := os.Stat(filepath.Join(dir, "empty.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if st.Size() != 0 {
+		t.Errorf("size = %d", st.Size())
+	}
+}
+
+func TestDownloadProbe416WithSize(t *testing.T) {
+
+	content := bytes.Repeat([]byte("n"), 300)
+
+	h := &rangeHandler{content: content, probe416: true}
+
+	srv := newTestServer(t, h)
+
+	dir := t.TempDir()
+
+	events := collect(t, context.Background(), DownloadRequest{
+		Url:       srv.URL + "/data.bin",
+		TargetDir: dir,
+		BlockSize: 100,
+	})
+
+	// The probe learned size 300 without range support: fresh full download.
+	wantStatuses(t, events, DetResolving, DetResolved, DetStarting, DetCompleted)
+
+	if events[1].TotalBytes != 300 {
+		t.Errorf("total = %d", events[1].TotalBytes)
+	}
+
+	data, err := os.ReadFile(filepath.Join(dir, "data.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(data, content) {
+		t.Fatal("content mismatch")
+	}
+}
+
+func TestDownloadHTTPError(t *testing.T) {
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+
+	t.Cleanup(srv.Close)
+
+	events := collect(t, context.Background(), DownloadRequest{
+		Url:       srv.URL + "/missing",
+		TargetDir: t.TempDir(),
+	})
+
+	wantStatuses(t, events, DetResolving, DetError)
+
+	err := events[1].Error
+
+	if err == nil || !strings.Contains(err.Error(), "unexpected HTTP status: 404") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestDownloadRedirect(t *testing.T) {
+
+	content := []byte("redirected content")
+
+	h := &rangeHandler{content: content}
+
+	mux := http.NewServeMux()
+
+	mux.Handle("/target", h)
+
+	mux.HandleFunc("/start", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/target", http.StatusTemporaryRedirect)
+	})
+
+	srv := httptest.NewServer(mux)
+
+	t.Cleanup(srv.Close)
+
+	t.Cleanup(func() { h.check(t) })
+
+	dir := t.TempDir()
+
+	events := collect(t, context.Background(), DownloadRequest{
+		Url:       srv.URL + "/start",
+		TargetDir: dir,
+	})
+
+	wantStatuses(t, events, DetResolving, DetResolved, DetStarting, DetCompleted)
+
+	resp := events[1].Response
+
+	if resp == nil {
+		t.Fatal("resolved event has no response")
+	}
+
+	if resp.Url != srv.URL+"/target" {
+		t.Errorf("resolved url = %q", resp.Url)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, "target")); err != nil {
+		t.Errorf("resolved file missing: %v", err)
+	}
+}
+
+func TestDownloadCancelMidTransfer(t *testing.T) {
+
+	content := bytes.Repeat([]byte("s"), 2000)
+
+	stall := make(chan struct{})
+
+	var rec writeRecorder
+
+	var transferCount atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+		if r.Header.Get("Range") == "bytes=0-0" {
+			w.Header().Set("ETag", `"v1"`)
+			w.Header().Set("Content-Range", "bytes 0-0/2000")
+			w.WriteHeader(http.StatusPartialContent)
+			rec.write(r, w, content[:1])
+			return
+		}
+
+		w.Header().Set("ETag", `"v1"`)
+		w.Header().Set("Content-Length", "2000")
+		w.WriteHeader(http.StatusOK)
+		rec.write(r, w, content[:100])
+
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+
+		if transferCount.Add(1) == 1 {
+			<-stall // hold the first transfer open until the test cancels
+		}
+
+		rec.write(r, w, content[100:])
+	}))
+
+	t.Cleanup(srv.Close)
+
+	t.Cleanup(func() {
+		close(stall)
+
+		// No rec.check here: response-write errors after the client
+		// cancelled are expected and not asserted.
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir := t.TempDir()
+
+	var events []DownloadEvent
+
+	cancelled := false
+
+	for ev := range Download(ctx, []DownloadRequest{{
+		Url:       srv.URL + "/data.bin",
+		TargetDir: dir,
+		BlockSize: 50,
+	}}, EventsEverySeconds(50*time.Millisecond)) {
+
+		events = append(events, ev)
+
+		// Cancel once progress shows bytes on disk, so the kept
+		// partial is non-empty deterministically.
+		if ev.Type == DetDownloading && ev.DownloadedBytes > 0 && !cancelled {
+			cancel()
+			cancelled = true
+		}
+	}
+
+	if !cancelled {
+		t.Fatal("never reached Downloading")
+	}
+
+	last := events[len(events)-1]
+
+	if last.Type != DetError || last.Error == nil || !errors.Is(last.Error, ErrCancelled) {
+		t.Fatalf("last event = %+v", last)
+	}
+
+	st, err := os.Stat(filepath.Join(dir, "data.bin") + partialExt)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if st.Size() == 0 {
+		t.Error("partial is empty")
+	}
+}
+
+func TestDownloadEarlyBreak(t *testing.T) {
+
+	// The server sends one chunk, then holds the transfer open so the
+	// aggregate progress tick fires while bytes are already on disk.
+	content := bytes.Repeat([]byte("e"), 10000)
+
+	stall := make(chan struct{})
+
+	var rec writeRecorder
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+		if r.Header.Get("Range") == "bytes=0-0" {
+			w.Header().Set("Content-Range", "bytes 0-0/10000")
+			w.WriteHeader(http.StatusPartialContent)
+			rec.write(r, w, content[:1])
+			return
+		}
+
+		w.Header().Set("Content-Length", "10000")
+		w.WriteHeader(http.StatusOK)
+		rec.write(r, w, content[:200])
+
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+
+		<-stall // hold the transfer open until the test finishes
+	}))
+
+	t.Cleanup(srv.Close)
+
+	t.Cleanup(func() { close(stall) })
+
+	// No write-error check: after the consumer breaks, server-side write
+	// failures are expected and not asserted.
+
+	dir := t.TempDir()
+
+	finalPath := filepath.Join(dir, "data.bin")
+
+	sawDownloading := false
+
+	for ev := range Download(context.Background(), []DownloadRequest{{
+		Url:       srv.URL + "/data.bin",
+		TargetDir: dir,
+		BlockSize: 100,
+	}}, EventsEverySeconds(50*time.Millisecond)) {
+		if ev.Type == DetDownloading && ev.DownloadedBytes > 0 {
+			sawDownloading = true
+			break // consumer stops at the first progress with bytes on disk
+		}
+	}
+
+	if !sawDownloading {
+		t.Fatal("never reached a Downloading event with bytes on disk")
+	}
+
+	st, err := os.Stat(finalPath + partialExt)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if st.Size() == 0 {
+		t.Error("partial empty after break")
+	}
+
+	if _, err := os.Stat(finalPath); !errors.Is(err, os.ErrNotExist) {
+		t.Error("final file exists after break")
+	}
+}
+
+func TestDownloadTransferInterrupted(t *testing.T) {
+
+	content := bytes.Repeat([]byte("i"), 200)
+
+	var rec writeRecorder
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+		if r.Header.Get("Range") == "bytes=0-0" {
+			w.Header().Set("Content-Range", "bytes 0-0/200")
+			w.WriteHeader(http.StatusPartialContent)
+			rec.write(r, w, content[:1])
+			return
+		}
+
+		// Transfer: claim 200 bytes, send 40, then kill the connection.
+		w.Header().Set("Content-Length", "200")
+		w.WriteHeader(http.StatusOK)
+		rec.write(r, w, content[:40])
+
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+
+		if hj, ok := w.(http.Hijacker); ok {
+			conn, _, err := hj.Hijack()
+			if err != nil {
+				t.Errorf("hijack: %v", err)
+				return
+			}
+
+			conn.Close()
+		}
+	}))
+
+	t.Cleanup(srv.Close)
+
+	t.Cleanup(func() { rec.check(t) })
+
+	dir := t.TempDir()
+
+	events := collect(t, context.Background(), DownloadRequest{
+		Url:       srv.URL + "/data.bin",
+		TargetDir: dir,
+		BlockSize: 10,
+	})
+
+	last := events[len(events)-1]
+
+	if last.Type != DetError || last.Error == nil || !strings.Contains(last.Error.Error(), "transfer failed") {
+		t.Fatalf("last = %+v", last)
+	}
+
+	st, err := os.Stat(filepath.Join(dir, "data.bin") + partialExt)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if st.Size() == 0 || st.Size() > 40 {
+		t.Errorf("partial size = %d", st.Size())
+	}
+}
+
+func TestDownloadSizeMismatch(t *testing.T) {
+
+	// The probe announces 200 bytes; the transfer sends fewer with a clean
+	// (chunked) end-of-body, so Stage 7 catches the mismatch.
+	content := bytes.Repeat([]byte("m"), 200)
+
+	var rec writeRecorder
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+		if r.Header.Get("Range") == "bytes=0-0" {
+			w.Header().Set("Content-Range", "bytes 0-0/200")
+			w.WriteHeader(http.StatusPartialContent)
+			rec.write(r, w, content[:1])
+			return
+		}
+
+		w.WriteHeader(http.StatusOK)
+		rec.write(r, w, content[:60])
+
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush() // commits to chunked encoding
+		}
+
+		// Return without more writes: clean chunked termination.
+	}))
+
+	t.Cleanup(srv.Close)
+
+	t.Cleanup(func() { rec.check(t) })
+
+	dir := t.TempDir()
+
+	finalPath := filepath.Join(dir, "data.bin")
+
+	events := collect(t, context.Background(), DownloadRequest{
+		Url:       srv.URL + "/data.bin",
+		TargetDir: dir,
+		BlockSize: 30,
+	})
+
+	last := events[len(events)-1]
+
+	if last.Type != DetError || last.Error == nil || !strings.Contains(last.Error.Error(), "size mismatch") {
+		t.Fatalf("last = %+v", last)
+	}
+
+	if _, err := os.Stat(finalPath + partialExt); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("partial not deleted: %v", err)
+	}
+}
+
+func TestDownloadInvalidRequests(t *testing.T) {
+
+	cases := []struct {
+		name string
+		req  DownloadRequest
+		want string // substring the error message must contain
+	}{
+		{"empty url", DownloadRequest{}, "invalid URL scheme"},
+		{"bad scheme", DownloadRequest{Url: "ftp://example.com/f"}, "invalid URL scheme"},
+		{"empty host", DownloadRequest{Url: "http://"}, "empty host"},
+		{"bad parse", DownloadRequest{Url: "http://[::1"}, "cannot parse URL"},
+		{"target name dotdot", DownloadRequest{Url: "http://x/f", TargetFilename: ".."}, "invalid target name"},
+		{"target name escape", DownloadRequest{Url: "http://x/f", TargetFilename: "../evil"}, "invalid target name"},
+		{"negative block size", DownloadRequest{Url: "http://x/f", BlockSize: -1}, "BlockSize must be >= 0"},
+		{"negative estimated size", DownloadRequest{Url: "http://x/f", EstimatedSize: -5}, "EstimatedSize must be >= 0"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+
+			events := collect(t, context.Background(), tc.req)
+
+			if len(events) != 1 || events[0].Type != DetError {
+				t.Fatalf("events = %v", statusNames(events))
+			}
+
+			if events[0].Error == nil || !strings.Contains(events[0].Error.Error(), tc.want) {
+				t.Errorf("error = %v, want substring %q", events[0].Error, tc.want)
+			}
+
+			if events[0].Response != nil || events[0].TotalBytes != -1 {
+				t.Errorf("stage 1 event fields: %+v", events[0])
+			}
+		})
+	}
+}
+
+func TestFilenameResolution(t *testing.T) {
+
+	content := []byte("f")
+
+	cases := []struct {
+		name    string
+		headers map[string]string
+		path    string
+		target  string
+		want    string // expected final base name; "" = ErrNameUnresolved error
+	}{
+		{"cd filename", map[string]string{"Content-Disposition": `attachment; filename="cd.zip"`}, "/url.zip", "", "cd.zip"},
+		{"cd filename token", map[string]string{"Content-Disposition": "attachment; filename=plain.zip"}, "/url.zip", "", "plain.zip"},
+		{"cd filename* preferred", map[string]string{"Content-Disposition": "attachment; filename=plain.zip; filename*=UTF-8''caf%C3%A9%20menu.zip"}, "/url.zip", "", "café menu.zip"},
+		{"cd filename* bad charset falls back", map[string]string{"Content-Disposition": "attachment; filename=plain.zip; filename*=ISO-8859-1''x.zip"}, "/url.zip", "", "plain.zip"},
+		{"url path", nil, "/downloads/data.bin", "", "data.bin"},
+		{"explicit target wins", map[string]string{"Content-Disposition": `attachment; filename="cd.zip"`}, "/url.zip", "explicit.bin", "explicit.bin"},
+		{"trailing slash unresolved", nil, "/downloads/", "", ""},
+		{"encoded dotdot unresolved", nil, "/%2e%2e", "", ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+				for k, v := range tc.headers {
+					w.Header().Set(k, v)
+				}
+
+				w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+				w.WriteHeader(http.StatusOK)
+
+				if _, err := w.Write(content); err != nil {
+					t.Errorf("write: %v", err)
+				}
+			}))
+
+			t.Cleanup(srv.Close)
+
+			dir := t.TempDir()
+
+			events := collect(t, context.Background(), DownloadRequest{
+				Url:            srv.URL + tc.path,
+				TargetDir:      dir,
+				TargetFilename: tc.target,
+			})
+
+			if tc.want == "" {
+				// The name is only known after the probe, so the
+				// resolving event precedes the error.
+				wantStatuses(t, events, DetResolving, DetError)
+
+				if events[1].Error == nil || !errors.Is(events[1].Error, ErrNameUnresolved) {
+					t.Errorf("error = %v, want ErrNameUnresolved", events[1].Error)
+				}
+
+				return
+			}
+
+			wantStatuses(t, events, DetResolving, DetResolved, DetStarting, DetCompleted)
+
+			if events[1].Response == nil {
+				t.Fatal("resolved event has no response")
+			}
+
+			if _, err := os.Stat(filepath.Join(dir, tc.want)); err != nil {
+				t.Errorf("resolved file %q: %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestDownloadRequestIsCopied(t *testing.T) {
+
+	content := []byte("copied")
+
+	h := &rangeHandler{content: content}
+
+	srv := newTestServer(t, h)
+
+	dir := t.TempDir()
+
+	otherDir := t.TempDir()
+
+	req := DownloadRequest{
+		Url:       srv.URL + "/data.bin",
+		TargetDir: dir,
+		Header:    http.Header{"X-A": []string{"1"}},
+	}
+
+	var events []DownloadEvent
+
+	for ev := range Download(context.Background(), []DownloadRequest{req}) {
+
+		events = append(events, ev)
+
+		if ev.Type == DetResolved {
+			// Mutating the caller's request mid-run must not affect it.
+			req.TargetDir = otherDir
+			req.Header.Set("X-A", "2")
+		}
+	}
+
+	wantStatuses(t, events, DetResolving, DetResolved, DetStarting, DetCompleted)
+
+	if _, err := os.Stat(filepath.Join(dir, "data.bin")); err != nil {
+		t.Errorf("file not in original dir: %v", err)
+	}
+
+	for _, ev := range events {
+		if ev.Type == DetDownloading {
+			continue // the aggregate event has no Request
+		}
+
+		if ev.Request == &req {
+			t.Fatal("event Request aliases the caller's request")
+		}
+
+		if ev.Request.TargetDir != dir {
+			t.Errorf("request copy target dir = %q", ev.Request.TargetDir)
+		}
+
+		if ev.Request.Header.Get("X-A") != "1" {
+			t.Errorf("request copy header X-A = %q", ev.Request.Header.Get("X-A"))
+		}
+	}
+}
+
+func TestTerminalEventInvariant(t *testing.T) {
+
+	check := func(name string, events []DownloadEvent) {
+
+		t.Helper()
+
+		if len(events) == 0 {
+			t.Fatalf("%s: empty sequence", name)
+		}
+
+		last := events[len(events)-1]
+
+		if !isTerminal(last.Type) {
+			t.Errorf("%s: last event %v not terminal", name, last.Type)
+		}
+
+		n := 0
+
+		for _, ev := range events {
+			if isTerminal(ev.Type) {
+				n++
+			}
+		}
+
+		if n != 1 {
+			t.Errorf("%s: %d terminal events", name, n)
+		}
+	}
+
+	content := bytes.Repeat([]byte("t"), 100)
+
+	h := &rangeHandler{content: content, etag: `"v1"`}
+
+	srv := newTestServer(t, h)
+
+	base := DownloadRequest{Url: srv.URL + "/data.bin", Etag: `"v1"`}
+
+	dir := t.TempDir()
+
+	check("fresh", collect(t, context.Background(),
+		DownloadRequest{Url: base.Url, TargetDir: dir, Etag: base.Etag}))
+
+	dir2 := t.TempDir()
+
+	fp := filepath.Join(dir2, "data.bin")
+
+	if err := os.WriteFile(fp, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	check("uptodate", collect(t, context.Background(),
+		DownloadRequest{Url: base.Url, TargetDir: dir2, Etag: base.Etag}))
+
+	dir3 := t.TempDir()
+
+	fp3 := filepath.Join(dir3, "data.bin")
+
+	if err := os.WriteFile(fp3, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	check("exists-unverified", collect(t, context.Background(),
+		DownloadRequest{Url: srv.URL + "/data.bin", TargetDir: dir3}))
+
+	dir4 := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(dir4, "data.bin")+partialExt, content[:40], 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	check("resume", collect(t, context.Background(),
+		DownloadRequest{Url: base.Url, TargetDir: dir4, Etag: base.Etag}))
+
+	srv404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+
+	t.Cleanup(srv404.Close)
+
+	check("http-error", collect(t, context.Background(),
+		DownloadRequest{Url: srv404.URL + "/x", TargetDir: t.TempDir()}))
+
+	hEmpty := &rangeHandler{}
+
+	srvEmpty := newTestServer(t, hEmpty)
+
+	check("empty-file", collect(t, context.Background(),
+		DownloadRequest{Url: srvEmpty.URL + "/empty", TargetDir: t.TempDir()}))
+}
+
+func TestDownloadBatch(t *testing.T) {
+
+	content := bytes.Repeat([]byte("b"), 50)
+
+	var rec writeRecorder
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+		if r.URL.Path == "/bad" {
+			http.NotFound(w, r)
+			return
+		}
+
+		rec.write(r, w, content)
+	}))
+
+	t.Cleanup(srv.Close)
+
+	t.Cleanup(func() { rec.check(t) })
+
+	dir := t.TempDir()
+
+	reqs := []DownloadRequest{
+		{Url: srv.URL + "/one", TargetDir: dir},
+		{Url: "ftp://example.com/x", TargetDir: dir}, // invalid shape: reported up front
+		{Url: srv.URL + "/bad", TargetDir: dir},
+		{Url: srv.URL + "/two", TargetDir: dir},
+	}
+
+	var events []DownloadEvent
+
+	for ev := range Download(context.Background(), reqs) {
+		events = append(events, ev)
+	}
+
+	// The up-front shape error is reported first, with its index.
+	if events[0].Index != 1 || events[0].Type != DetError {
+		t.Fatalf("first event = index %d %v", events[0].Index, events[0].Type)
+	}
+
+	byIndex := map[int][]DownloadEvent{}
+
+	for _, ev := range events {
+		if ev.Type == DetDownloading {
+			if ev.Index != -1 || ev.Request != nil {
+				t.Fatalf("aggregate event fields: index %d request %v", ev.Index, ev.Request)
+			}
+
+			continue
+		}
+
+		byIndex[ev.Index] = append(byIndex[ev.Index], ev)
+	}
+
+	want := map[int][]DownloadEventType{
+		0: {DetResolving, DetResolved, DetStarting, DetCompleted},
+		1: {DetError}, // up-front shape error only; no download runs
+		2: {DetResolving, DetError},
+		3: {DetResolving, DetResolved, DetStarting, DetCompleted},
+	}
+
+	if len(byIndex) != len(want) {
+		t.Fatalf("got %d indices, want %d", len(byIndex), len(want))
+	}
+
+	for idx, wantSeq := range want {
+
+		var got []DownloadEventType
+
+		for _, ev := range byIndex[idx] {
+			got = append(got, ev.Type)
+		}
+
+		if !slices.Equal(got, wantSeq) {
+			t.Errorf("index %d statuses %v, want %v", idx, got, wantSeq)
+		}
+	}
+
+	for _, name := range []string{"one", "two"} {
+
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+
+		if !bytes.Equal(data, content) {
+			t.Errorf("%s content mismatch", name)
+		}
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, "bad")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("bad file exists: %v", err)
+	}
+}
+
+func TestBatchAggregateProgress(t *testing.T) {
+
+	// The transfer sends one chunk, then holds the connection open so the
+	// aggregate progress event fires while the size is already settled.
+	content := bytes.Repeat([]byte("a"), 500)
+
+	stall := make(chan struct{})
+
+	var rec writeRecorder
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+		if r.Header.Get("Range") == "bytes=0-0" {
+			w.Header().Set("Content-Range", "bytes 0-0/500")
+			w.WriteHeader(http.StatusPartialContent)
+			rec.write(r, w, content[:1])
+			return
+		}
+
+		w.Header().Set("Content-Length", "500")
+		w.WriteHeader(http.StatusOK)
+		rec.write(r, w, content[:200])
+
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+
+		<-stall // hold the transfer open until the test cancels
+	}))
+
+	t.Cleanup(srv.Close)
+
+	t.Cleanup(func() { close(stall) })
+
+	dir := t.TempDir()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var sawAggregate bool
+
+	var last DownloadEvent
+
+	for ev := range Download(ctx, []DownloadRequest{{
+		Url:       srv.URL + "/big",
+		TargetDir: dir,
+	}}, EventsEverySeconds(50*time.Millisecond)) {
+
+		last = ev
+
+		if ev.Type == DetDownloading && ev.DownloadedBytes > 0 && !sawAggregate {
+			if ev.Index != -1 || ev.Request != nil {
+				t.Fatalf("aggregate event fields: index %d request %v", ev.Index, ev.Request)
+			}
+
+			if ev.TotalBytes != int64(len(content)) {
+				t.Errorf("aggregate TotalBytes = %d, want %d", ev.TotalBytes, len(content))
+			}
+
+			sawAggregate = true
+
+			cancel() // stop the held transfer; the DetError must still arrive
+		}
+	}
+
+	if !sawAggregate {
+		t.Fatal("never saw an aggregate DetDownloading event with bytes on disk")
+	}
+
+	if last.Type != DetError || last.Error == nil || !errors.Is(last.Error, ErrCancelled) {
+		t.Fatalf("last event after cancel = %+v", last)
+	}
+}
+
+func TestSizeOnlyValidation(t *testing.T) {
+
+	content := []byte("hello world")
+
+	h := &rangeHandler{content: content} // no validators
+
+	srv := newTestServer(t, h)
+
+	t.Run("size match is sufficient", func(t *testing.T) {
+
+		dir := t.TempDir()
+
+		finalPath := filepath.Join(dir, "data.bin")
+
+		if err := os.WriteFile(finalPath, content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		events := collect(t, context.Background(), DownloadRequest{
+			Url:       srv.URL + "/data.bin",
+			TargetDir: dir,
+		}, SizeOnlyValidation())
+
+		wantStatuses(t, events, DetResolving, DetResolved, DetValidFileExists)
+	})
+
+	t.Run("size mismatch re-downloads", func(t *testing.T) {
+
+		dir := t.TempDir()
+
+		finalPath := filepath.Join(dir, "data.bin")
+
+		if err := os.WriteFile(finalPath, []byte("short"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		events := collect(t, context.Background(), DownloadRequest{
+			Url:       srv.URL + "/data.bin",
+			TargetDir: dir,
+		}, SizeOnlyValidation())
+
+		wantStatuses(t, events, DetResolving, DetResolved, DetStarting, DetCompleted)
+
+		data, err := os.ReadFile(finalPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if !bytes.Equal(data, content) {
+			t.Error("content mismatch")
+		}
+	})
+}
+
+func TestDefaultConcurrencyBounds(t *testing.T) {
+
+	if c := defaultConcurrency(); c < 1 || c > 4 {
+		t.Errorf("defaultConcurrency = %d, want [1, 4]", c)
+	}
+}
+
+func TestBatchProgressTotalBytes(t *testing.T) {
+
+	cases := []struct {
+		name         string
+		total        int
+		expectedSum  int64
+		unknownCount int64
+		settledCount int64
+		want         int64
+	}{
+		{"nothing settled", 2, 100, 0, 0, -1},
+		{"partially settled", 2, 100, 0, 1, -1},
+		{"all settled with unknown size", 2, 100, 1, 2, -1},
+		{"all settled known", 2, 300, 0, 2, 300},
+		{"empty batch", 0, 0, 0, 0, 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+
+			p := &batchProgress{total: tc.total}
+			p.expectedSum.Store(tc.expectedSum)
+			p.unknownCount.Store(tc.unknownCount)
+			p.settledCount.Store(tc.settledCount)
+
+			if got := p.totalBytes(); got != tc.want {
+				t.Errorf("totalBytes = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDownloadOptions(t *testing.T) {
+
+	c := &downloadConfig{}
+
+	MaxDownloads(3)(c)
+	if c.maxDownloads != 3 {
+		t.Errorf("maxDownloads = %d, want 3", c.maxDownloads)
+	}
+
+	EventsEverySeconds(2 * time.Second)(c)
+	if c.eventsEvery != 2*time.Second {
+		t.Errorf("eventsEvery = %v, want 2s", c.eventsEvery)
+	}
+
+	SizeOnlyValidation()(c)
+	if !c.sizeOnlyValidation {
+		t.Error("sizeOnlyValidation not set")
+	}
+}
