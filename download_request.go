@@ -30,7 +30,8 @@ type DownloadRequest struct {
 	// library default client.
 	Client *http.Client
 	// Header is sent with every request drip makes. Values reach only the
-	// Url's initial host, never redirect targets on other hosts.
+	// Url's initial host, never redirect targets on other hosts. Headers
+	// drip manages itself (Range, If-Range, Accept-Encoding) are rejected.
 	Header http.Header
 	// Force skips every freshness and resume check: the download always
 	// starts from offset 0 and overwrites the final file.
@@ -62,6 +63,12 @@ func validateRequestShape(req *DownloadRequest) error {
 
 	if req.EstimatedSize < 0 {
 		return fmt.Errorf("%w: EstimatedSize must be >= 0", ErrInvalidRequest)
+	}
+
+	for k := range req.Header {
+		if ck := http.CanonicalHeaderKey(k); ck == "Range" || ck == "If-Range" || ck == "Accept-Encoding" {
+			return fmt.Errorf("%w: header %q is managed by drip", ErrInvalidRequest, ck)
+		}
 	}
 
 	return nil

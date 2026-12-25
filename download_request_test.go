@@ -2,6 +2,7 @@ package drip
 
 import (
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 )
@@ -54,6 +55,8 @@ func TestValidateRequestShapeSentinels(t *testing.T) {
 		{Url: "http://[::1"},
 		{Url: "http://x/f", TargetFilename: ".."},
 		{Url: "http://x/f", EstimatedSize: -5},
+		{Url: "http://x/f", Header: http.Header{"Range": []string{"bytes=0-1"}}},
+		{Url: "http://x/f", Header: http.Header{"accept-encoding": []string{"gzip"}}},
 	}
 
 	for _, req := range cases {

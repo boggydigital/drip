@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"mime"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -60,53 +59,48 @@ const (
 	actionResume
 )
 
-// guardKey carries the per-request redirect hygiene state through the
-// request context.
-type guardKey struct{}
+// checkRedirect returns an http.Client.CheckRedirect enforcing drip's redirect
+// hygiene on top of an optional caller policy: https-to-http downgrades are
+// refused, caller-supplied headers are stripped when a hop leaves the initial
+// host, and — when the caller supplied no policy — the default ten-redirect
+// cap applies. via[0] is the initial request; its scheme and host anchor both
+// checks.
+func checkRedirect(custom http.Header, next func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
 
-// hygieneGuard is immutable and safe for concurrent use.
-type hygieneGuard struct {
-	initialHost  string      // host:port of the initial request URL
-	initialHttps bool        // initial URL scheme is https
-	custom       http.Header // caller-supplied headers, sent to the initial host only
-}
+	return func(req *http.Request, via []*http.Request) error {
 
-// hygieneRoundTripper enforces redirect hygiene: caller-supplied headers are
-// injected only on hops to the initial host, and https-to-http downgrades are
-// refused. Requests without a guard (not made by drip) pass through
-// unchanged.
-type hygieneRoundTripper struct {
-	base http.RoundTripper
-}
+		if via[0].URL.Scheme == "https" && req.URL.Scheme == "http" {
+			return fmt.Errorf("%w to %q", ErrInsecureDowngrade, req.URL.String())
+		}
 
-// RoundTrip implements http.RoundTripper.
-func (t *hygieneRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-
-	base := t.base
-
-	if base == nil {
-		base = http.DefaultTransport
-	}
-
-	g, ok := req.Context().Value(guardKey{}).(*hygieneGuard)
-
-	if !ok {
-		return base.RoundTrip(req)
-	}
-
-	if g.initialHttps && req.URL.Scheme == "http" {
-		return nil, fmt.Errorf("%w to %q", ErrInsecureDowngrade, req.URL.String())
-	}
-
-	if req.URL.Host == g.initialHost {
-		for k, vs := range g.custom {
-			for _, v := range vs {
-				req.Header.Set(k, v)
+		if req.URL.Host != via[0].URL.Host {
+			for k := range custom {
+				req.Header.Del(k)
 			}
 		}
-	}
 
-	return base.RoundTrip(req)
+		if next != nil {
+			return next(req, via)
+		}
+
+		if len(via) >= 10 {
+			return errors.New("drip: stopped after 10 redirects")
+		}
+
+		return nil
+	}
+}
+
+// setCallerHeaders copies the caller's custom headers onto req. drip sets them
+// on every request it makes; net/http forwards them across same-host hops and
+// checkRedirect strips them when a hop leaves the initial host.
+func setCallerHeaders(req *http.Request, custom http.Header) {
+
+	for k, vs := range custom {
+		for _, v := range vs {
+			req.Header.Set(k, v)
+		}
+	}
 }
 
 // runState holds the mutable state of one download within a batch. Derived
@@ -116,7 +110,6 @@ type runState struct {
 	ctx                context.Context
 	req                *DownloadRequest
 	client             *http.Client
-	initialUrl         *url.URL
 	resp               *DownloadResponse
 	suggested          string
 	downloaded         atomic.Int64
@@ -201,28 +194,17 @@ func (s *runState) settle() {
 	s.progress.settledCount.Add(1)
 }
 
-// guardCtx derives a context carrying the hygiene guard for the run's
-// initial URL.
-func (s *runState) guardCtx() context.Context {
-	return context.WithValue(s.ctx, guardKey{}, &hygieneGuard{
-		initialHost:  s.initialUrl.Host,
-		initialHttps: s.initialUrl.Scheme == "https",
-		custom:       s.req.Header,
-	})
-}
-
 // downloadOne executes the eight stages of one download within a batch.
 func (s *runState) downloadOne() {
 
 	// Stage 1: prepare the directory.
-	dir, u, err := prepareDir(s.req)
+	dir, err := prepareDir(s.req)
 	if err != nil {
 		s.emit(DetError, 0, err)
 		return
 	}
 
 	s.dir = dir
-	s.initialUrl = u
 	s.client = clientFor(s.req)
 
 	// Stage 2: probe the remote.
@@ -320,10 +302,12 @@ func (s *runState) downloadOne() {
 // the run state.
 func (s *runState) probe() (*DownloadResponse, error) {
 
-	httpReq, err := http.NewRequestWithContext(s.guardCtx(), http.MethodGet, s.req.Url, http.NoBody)
+	httpReq, err := http.NewRequestWithContext(s.ctx, http.MethodGet, s.req.Url, http.NoBody)
 	if err != nil {
 		return nil, fmt.Errorf("drip: cannot build probe request: %w", err)
 	}
+
+	setCallerHeaders(httpReq, s.req.Header)
 
 	httpReq.Header.Set("Range", "bytes=0-0")
 	httpReq.Header.Set("Accept-Encoding", "identity")
@@ -498,10 +482,12 @@ func (s *runState) transferWithTemp(offset int64, temp *os.File) (stop bool, err
 		err = errors.Join(err, fmt.Errorf("drip: cannot close partial file: %w", cerr))
 	}()
 
-	httpReq, err := http.NewRequestWithContext(s.guardCtx(), http.MethodGet, s.req.Url, http.NoBody)
+	httpReq, err := http.NewRequestWithContext(s.ctx, http.MethodGet, s.req.Url, http.NoBody)
 	if err != nil {
 		return false, fmt.Errorf("drip: cannot build transfer request: %w", err)
 	}
+
+	setCallerHeaders(httpReq, s.req.Header)
 
 	httpReq.Header.Set("Accept-Encoding", "identity")
 
@@ -620,18 +606,22 @@ func (s *runState) finalize() error {
 	return nil
 }
 
-// clientFor returns the HTTP client for a run. When req.Client is nil the
-// process-wide default is used. Otherwise the caller's client is shallow-copied
-// and its Transport wrapped with redirect hygiene, leaving the caller's client
-// object untouched.
+// clientFor returns the HTTP client for a run. The base is the process-wide
+// default when req.Client is nil, otherwise the caller's client. Either way a
+// shallow copy is made — the Transport (and CookieJar) is shared, so
+// connections stay pooled — and its CheckRedirect is wrapped with drip's
+// redirect hygiene, leaving the original client object untouched.
 func clientFor(req *DownloadRequest) *http.Client {
 
-	if req.Client == nil {
-		return defaultClient()
+	base := defaultClient()
+
+	if req.Client != nil {
+		base = req.Client
 	}
 
-	c := *req.Client
-	c.Transport = &hygieneRoundTripper{base: c.Transport}
+	c := *base
+
+	c.CheckRedirect = checkRedirect(req.Header, c.CheckRedirect)
 
 	return &c
 }
@@ -648,56 +638,42 @@ var defaultClient = sync.OnceValue(func() *http.Client {
 	if !ok {
 		// DefaultTransport was replaced with a non-*http.Transport; use it
 		// as-is rather than panicking.
-		return &http.Client{Transport: &hygieneRoundTripper{base: http.DefaultTransport}}
+		return &http.Client{Transport: http.DefaultTransport}
 	}
 
-	t := base.Clone() // keeps Proxy from env, HTTP/2, pooling
+	t := base.Clone() // keeps Proxy from env, HTTP/2, dial, pooling, timeouts
 
-	t.DialContext = (&net.Dialer{
-		Timeout:   30 * time.Second, // TCP connect
-		KeepAlive: 30 * time.Second,
-	}).DialContext
-
-	t.TLSHandshakeTimeout = 10 * time.Second
 	t.ResponseHeaderTimeout = 30 * time.Second // request sent -> headers received
-	t.IdleConnTimeout = 90 * time.Second
-	t.ExpectContinueTimeout = 1 * time.Second
 	t.MaxConnsPerHost = defaultMaxConnsPerHost
 
-	return &http.Client{Transport: &hygieneRoundTripper{base: t}}
+	return &http.Client{Transport: t}
 })
 
-// prepareDir resolves and prepares the target directory and parses the request
-// URL (stage 1 of downloadOne). Request shape is already validated by
-// validateRequestShape, so this only resolves the directory and the parsed URL
-// that drives redirect hygiene.
-func prepareDir(req *DownloadRequest) (string, *url.URL, error) {
-
-	u, err := url.Parse(req.Url)
-	if err != nil {
-		return "", nil, fmt.Errorf("%w: cannot parse URL %q: %w", ErrInvalidRequest, req.Url, err)
-	}
+// prepareDir resolves and prepares the target directory (stage 1 of
+// downloadOne). Request shape is already validated by validateRequestShape,
+// so this only resolves the directory.
+func prepareDir(req *DownloadRequest) (string, error) {
 
 	dir := req.TargetDir
 
 	if dir == "" {
 		wd, err := os.Getwd()
 		if err != nil {
-			return "", nil, fmt.Errorf("drip: cannot resolve working directory: %w", err)
+			return "", fmt.Errorf("drip: cannot resolve working directory: %w", err)
 		}
 
 		dir = wd
 	}
 
 	if err := os.MkdirAll(dir, dirMode); err != nil {
-		return "", nil, fmt.Errorf("drip: cannot create target directory %q: %w", dir, err)
+		return "", fmt.Errorf("drip: cannot create target directory %q: %w", dir, err)
 	}
 
 	if err := checkWritable(dir); err != nil {
-		return "", nil, fmt.Errorf("drip: target directory %q is not writable: %w", dir, err)
+		return "", fmt.Errorf("drip: target directory %q is not writable: %w", dir, err)
 	}
 
-	return dir, u, nil
+	return dir, nil
 }
 
 // checkWritable verifies the directory accepts new files by creating and

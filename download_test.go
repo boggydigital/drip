@@ -871,6 +871,56 @@ func TestDownloadRedirect(t *testing.T) {
 	}
 }
 
+func TestRedirectHeaderInheritance(t *testing.T) {
+
+	content := []byte("redirected content")
+
+	var mu sync.Mutex
+
+	var gotToken string
+
+	target := &rangeHandler{
+		content: content,
+		onRequest: func(r *http.Request) {
+			if tok := r.Header.Get("X-Token"); tok != "" {
+				mu.Lock()
+				gotToken = tok
+				mu.Unlock()
+			}
+		},
+	}
+
+	mux := http.NewServeMux()
+
+	mux.Handle("/target", target)
+
+	mux.HandleFunc("/start", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/target", http.StatusTemporaryRedirect)
+	})
+
+	srv := httptest.NewServer(mux)
+
+	t.Cleanup(srv.Close)
+
+	dir := t.TempDir()
+
+	collect(t, context.Background(), DownloadRequest{
+		Url:       srv.URL + "/start",
+		TargetDir: dir,
+		Header:    http.Header{"X-Token": []string{"secret"}},
+	})
+
+	mu.Lock()
+
+	token := gotToken
+
+	mu.Unlock()
+
+	if token != "secret" {
+		t.Errorf("same-host redirect hop X-Token = %q, want %q (net/http did not forward the header)", token, "secret")
+	}
+}
+
 func TestDownloadCancelMidTransfer(t *testing.T) {
 
 	content := bytes.Repeat([]byte("s"), 2000)
@@ -1162,6 +1212,7 @@ func TestDownloadInvalidRequests(t *testing.T) {
 		{"target name dotdot", DownloadRequest{Url: "http://x/f", TargetFilename: ".."}, "invalid target name"},
 		{"target name escape", DownloadRequest{Url: "http://x/f", TargetFilename: "../evil"}, "invalid target name"},
 		{"negative estimated size", DownloadRequest{Url: "http://x/f", EstimatedSize: -5}, "EstimatedSize must be >= 0"},
+		{"reserved range header", DownloadRequest{Url: "http://x/f", Header: http.Header{"Range": []string{"bytes=0-1"}}}, "managed by drip"},
 	}
 
 	for _, tc := range cases {

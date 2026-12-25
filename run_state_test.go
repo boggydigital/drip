@@ -1,14 +1,12 @@
 package drip
 
 import (
-	"context"
 	"errors"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
@@ -360,105 +358,88 @@ func TestIfRangeValue(t *testing.T) {
 
 // ---------------------------------------------------------------- redirect hygiene
 
-type roundTripFunc func(*http.Request) (*http.Response, error)
+func TestCheckRedirect(t *testing.T) {
 
-func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+	custom := http.Header{"X-Token": []string{"secret"}}
 
-func TestHygieneRoundTripper(t *testing.T) {
+	newReq := func(url string) *http.Request {
 
-	var mu sync.Mutex
+		r, err := http.NewRequest(http.MethodGet, url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
 
-	var got http.Header
-
-	base := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		mu.Lock()
-		got = r.Header.Clone()
-		mu.Unlock()
-
-		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
-	})
-
-	rt := &hygieneRoundTripper{base: base}
-
-	guard := &hygieneGuard{
-		initialHost: "example.com",
-		custom:      http.Header{"X-Token": []string{"secret"}},
+		return r
 	}
 
-	ctx := context.WithValue(context.Background(), guardKey{}, guard)
+	// https-to-http downgrade is refused.
+	err := checkRedirect(custom, nil)(newReq("http://example.com/a"), []*http.Request{newReq("https://example.com/")})
 
-	// Same host: caller header injected.
-	r1, err := http.NewRequest(http.MethodGet, "http://example.com/a", nil)
-	if err != nil {
-		t.Fatal(err)
+	if !errors.Is(err, ErrInsecureDowngrade) {
+		t.Errorf("downgrade err = %v, want ErrInsecureDowngrade", err)
 	}
 
-	r1 = r1.WithContext(ctx)
+	// Cross-host hop: net/http forwards the caller header; checkRedirect
+	// strips it because the hop left the initial host.
+	crossReq := newReq("http://other.com/a")
 
-	if _, err := rt.RoundTrip(r1); err != nil {
-		t.Fatal(err)
+	crossReq.Header.Set("X-Token", "secret")
+
+	if err := checkRedirect(custom, nil)(crossReq, []*http.Request{newReq("http://example.com/")}); err != nil {
+		t.Fatalf("cross-host: %v", err)
 	}
 
-	mu.Lock()
-	if got.Get("X-Token") != "secret" {
-		t.Errorf("same-host hop missing X-Token: %v", got)
-	}
-	mu.Unlock()
-
-	// Cross host: caller header stripped.
-	r2, err := http.NewRequest(http.MethodGet, "http://other.com/a", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	r2 = r2.WithContext(ctx)
-
-	if _, err := rt.RoundTrip(r2); err != nil {
-		t.Fatal(err)
-	}
-
-	mu.Lock()
-	if got.Get("X-Token") != "" {
+	if crossReq.Header.Get("X-Token") != "" {
 		t.Error("cross-host hop leaked X-Token")
 	}
-	mu.Unlock()
 
-	// https-to-http downgrade refused.
-	httpsGuard := &hygieneGuard{
-		initialHost:  "example.com",
-		initialHttps: true,
-		custom:       http.Header{"X-Token": []string{"secret"}},
+	// Same-host hop: the caller header is kept and the redirect allowed.
+	sameReq := newReq("http://example.com/b")
+
+	sameReq.Header.Set("X-Token", "secret")
+
+	if err := checkRedirect(custom, nil)(sameReq, []*http.Request{newReq("http://example.com/a")}); err != nil {
+		t.Fatalf("same-host: %v", err)
 	}
 
-	ctx2 := context.WithValue(context.Background(), guardKey{}, httpsGuard)
-
-	r3, err := http.NewRequest(http.MethodGet, "http://example.com/a", nil)
-	if err != nil {
-		t.Fatal(err)
+	if sameReq.Header.Get("X-Token") != "secret" {
+		t.Errorf("same-host hop lost X-Token: %v", sameReq.Header)
 	}
 
-	r3 = r3.WithContext(ctx2)
+	// Ten-redirect cap applies when the caller supplied no policy.
+	via := make([]*http.Request, 10)
 
-	if _, err := rt.RoundTrip(r3); err == nil {
-		t.Error("downgrade not refused")
-	} else if !strings.Contains(err.Error(), "downgrade") {
-		t.Errorf("downgrade error = %v", err)
-	} else if !errors.Is(err, ErrInsecureDowngrade) {
-		t.Errorf("downgrade error = %v, want ErrInsecureDowngrade matchable", err)
+	for i := range via {
+		via[i] = newReq("http://example.com/")
 	}
 
-	// No guard: passthrough.
-	r4, err := http.NewRequest(http.MethodGet, "http://anything.com/a", nil)
-	if err != nil {
-		t.Fatal(err)
+	if err := checkRedirect(custom, nil)(newReq("http://example.com/a"), via); err == nil || !strings.Contains(err.Error(), "10 redirects") {
+		t.Errorf("cap err = %v, want 10-redirect error", err)
 	}
 
-	if _, err := rt.RoundTrip(r4); err != nil {
-		t.Errorf("passthrough: %v", err)
+	// The caller's own policy governs the count once hygiene passed.
+	var called bool
+
+	next := func(r *http.Request, v []*http.Request) error {
+		called = true
+		return errors.New("caller policy")
+	}
+
+	err = checkRedirect(custom, next)(newReq("http://example.com/b"), []*http.Request{newReq("http://example.com/a")})
+
+	if !called {
+		t.Error("caller next not called")
+	}
+
+	if err == nil || err.Error() != "caller policy" {
+		t.Errorf("next err = %v, want caller policy", err)
+	}
+
+	// A caller policy that allows the redirect exempts it from the cap.
+	if err := checkRedirect(custom, func(r *http.Request, v []*http.Request) error { return nil })(newReq("http://example.com/a"), via); err != nil {
+		t.Errorf("caller policy at cap: %v, want nil", err)
 	}
 }
-
-// ---------------------------------------------------------------- fuzz
 
 func FuzzContentDispositionFilename(f *testing.F) {
 
