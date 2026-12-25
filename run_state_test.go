@@ -572,20 +572,3 @@ func TestRunStatePaths(t *testing.T) {
 		t.Errorf("tempPath = %q, want %q", got, want)
 	}
 }
-
-func TestRunStateBlockSize(t *testing.T) {
-
-	req := DownloadRequest{BlockSize: 42}
-	s := &runState{req: &req}
-
-	if got := s.blockSize(); got != 42 {
-		t.Errorf("blockSize = %d, want 42", got)
-	}
-
-	req2 := DownloadRequest{}
-	s2 := &runState{req: &req2}
-
-	if got := s2.blockSize(); got != defaultBlockSize {
-		t.Errorf("blockSize = %d, want %d", got, defaultBlockSize)
-	}
-}

@@ -12,7 +12,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,8 +19,6 @@ import (
 )
 
 const (
-	// defaultBlockSize is used when DownloadRequest.BlockSize is 0.
-	defaultBlockSize = 1 << 20 // 1 MiB
 	// partialExt is appended to the final path to form the partial path.
 	partialExt = ".download"
 	// dirMode is the mode used when creating TargetDir.
@@ -148,15 +145,6 @@ func (s *runState) totalBytes() int64 {
 	}
 
 	return -1
-}
-
-// blockSize returns the configured block size or the default.
-func (s *runState) blockSize() int64 {
-	if s.req.BlockSize > 0 {
-		return s.req.BlockSize
-	}
-
-	return defaultBlockSize
 }
 
 // fileName resolves the final file name: the caller's TargetFilename when
@@ -489,7 +477,9 @@ func (s *runState) transfer(offset int64) (bool, error) {
 	return s.transferWithTemp(offset, temp)
 }
 
-// transferWithTemp runs the request, reconcile and copy phases of stage 6.
+// transferWithTemp runs the request, reconcile and stream phases of stage 6.
+// The body is streamed with a single io.Copy through a counting writer, so
+// the download's byte counter advances on every write, not per block.
 // Failures are returned as errors for downloadOne to emit; the only event it
 // emits itself is DetRestarting. The partial file is closed on every path: on
 // an early break the close error is dropped because the consumer is gone and
@@ -570,8 +560,12 @@ func (s *runState) transferWithTemp(offset int64, temp *os.File) (stop bool, err
 		}
 	}
 
-	if err := s.copyBody(resp.Body, temp, offset, s.blockSize()); err != nil {
-		return false, err
+	if _, err := io.Copy(countingWriter{w: temp, n: &s.downloaded}, resp.Body); err != nil {
+		if s.ctx.Err() != nil {
+			return false, ErrCancelled
+		}
+
+		return false, ErrTransferFailed(err)
 	}
 
 	if err := temp.Sync(); err != nil {
@@ -581,40 +575,21 @@ func (s *runState) transferWithTemp(offset int64, temp *os.File) (stop bool, err
 	return false, nil
 }
 
-// copyBody streams the response body into the partial in blocks, updating this
-// download's byte counter that the orchestrator reads for the aggregate
-// DetDownloading events. It emits no events itself. io.CopyN reports the
-// failing error as-is: disk failures are *os.PathError on the partial, network
-// failures are the read error; both are returned as ErrTransferFailed. A
-// cancelled context surfaces as ErrCancelled.
-func (s *runState) copyBody(body io.Reader, temp *os.File, offset, blockSize int64) error {
+// countingWriter counts the bytes written to the wrapped writer into n.
+// transferWithTemp streams the body through it with io.Copy, so the
+// download's byte counter advances on every write: progress reflects bytes
+// on disk even while the body is still streaming or the connection stalls.
+type countingWriter struct {
+	w io.Writer
+	n *atomic.Int64
+}
 
-	done := offset
+func (c countingWriter) Write(p []byte) (int, error) {
 
-	for {
+	n, err := c.w.Write(p)
+	c.n.Add(int64(n))
 
-		if s.ctx.Err() != nil {
-			return ErrCancelled
-		}
-
-		n, err := io.CopyN(temp, body, blockSize)
-		done += n
-
-		if n > 0 {
-			s.downloaded.Store(done)
-		}
-
-		switch {
-		case err == nil:
-			continue
-		case err == io.EOF:
-			return nil
-		case s.ctx.Err() != nil:
-			return ErrCancelled
-		default:
-			return ErrTransferFailed(err)
-		}
-	}
+	return n, err
 }
 
 // openTemp opens the partial for writing: create or truncate at offset 0,
@@ -749,65 +724,36 @@ func checkWritable(dir string) error {
 
 // contentRangeTotal parses the total size from a Content-Range header
 // ("bytes 0-0/12345" or "bytes */0"). It reports false when absent or
-// malformed.
+// malformed. The unit is matched case-sensitively: servers send the
+// lowercase "bytes" per convention.
 func contentRangeTotal(header string) (int64, bool) {
-	rest, ok := cutBytesPrefix(header)
-	if !ok {
-		return 0, false
+
+	var start, end, total int64
+
+	if n, err := fmt.Sscanf(header, "bytes %d-%d/%d", &start, &end, &total); err == nil && n == 3 && start >= 0 && start <= end && end >= 0 {
+		return total, true
 	}
 
-	_, total, ok := strings.Cut(rest, "/")
-	if !ok {
-		return 0, false
+	if n, err := fmt.Sscanf(header, "bytes */%d", &total); err == nil && n == 1 && total >= 0 {
+		return total, true
 	}
 
-	total = strings.TrimSpace(total)
-	if total == "*" {
-		return 0, false
-	}
-
-	n, err := strconv.ParseInt(total, 10, 64)
-	if err != nil || n < 0 {
-		return 0, false
-	}
-
-	return n, true
+	return 0, false
 }
 
 // contentRangeStart parses the start offset from a Content-Range header
-// ("bytes 4096-9999/10000"). It reports false when absent or malformed.
+// ("bytes 4096-9999/10000"). It reports false when absent or malformed,
+// including the starred "bytes */N" form. The unit is matched
+// case-sensitively: servers send the lowercase "bytes" per convention.
 func contentRangeStart(header string) (int64, bool) {
-	rest, ok := cutBytesPrefix(header)
-	if !ok {
-		return 0, false
+
+	var start, end, total int64
+
+	if n, err := fmt.Sscanf(header, "bytes %d-%d/%d", &start, &end, &total); err == nil && n == 3 && start >= 0 && start <= end && end >= 0 && total >= 0 {
+		return start, true
 	}
 
-	rng, _, ok := strings.Cut(rest, "/")
-	if !ok {
-		return 0, false
-	}
-
-	first, _, ok := strings.Cut(strings.TrimSpace(rng), "-")
-	if !ok {
-		return 0, false
-	}
-
-	n, err := strconv.ParseInt(strings.TrimSpace(first), 10, 64)
-	if err != nil || n < 0 {
-		return 0, false
-	}
-
-	return n, true
-}
-
-// cutBytesPrefix strips a leading "bytes " unit, case-insensitively.
-func cutBytesPrefix(v string) (string, bool) {
-	v = strings.TrimSpace(v)
-	if len(v) >= 6 && strings.EqualFold(v[:6], "bytes ") {
-		return v[6:], true
-	}
-
-	return "", false
+	return 0, false
 }
 
 // suggestedName resolves the file name from Content-Disposition, falling

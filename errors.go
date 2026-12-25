@@ -17,9 +17,6 @@ var (
 	// from the response headers or the URL path.
 	ErrNameUnresolved = errors.New("drip: cannot resolve file name from response headers or URL")
 
-	// ErrBlockSizeNegative is reported when BlockSize is negative.
-	ErrBlockSizeNegative = errors.New("drip: BlockSize must be >= 0")
-
 	// ErrEstimatedSizeNegative is reported when EstimatedSize is negative.
 	ErrEstimatedSizeNegative = errors.New("drip: EstimatedSize must be >= 0")
 )

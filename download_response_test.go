@@ -12,10 +12,11 @@ func TestCollectValidators(t *testing.T) {
 
 	t.Run("both validators", func(t *testing.T) {
 
-		resp := &http.Response{Header: http.Header{
-			"ETag":          []string{`"v1"`},
-			"Last-Modified": []string{lm.Format(http.TimeFormat)},
-		}}
+		h := http.Header{}
+		h.Set("ETag", `"v1"`)
+		h.Set("Last-Modified", lm.Format(http.TimeFormat))
+
+		resp := &http.Response{Header: h}
 
 		out := &DownloadResponse{}
 		collectValidators(resp, out)
@@ -31,10 +32,11 @@ func TestCollectValidators(t *testing.T) {
 
 	t.Run("malformed last-modified ignored", func(t *testing.T) {
 
-		resp := &http.Response{Header: http.Header{
-			"ETag":          []string{`"v1"`},
-			"Last-Modified": []string{"not-a-date"},
-		}}
+		h := http.Header{}
+		h.Set("ETag", `"v1"`)
+		h.Set("Last-Modified", "not-a-date")
+
+		resp := &http.Response{Header: h}
 
 		out := &DownloadResponse{}
 		collectValidators(resp, out)
@@ -77,12 +79,13 @@ func TestRefreshFacts(t *testing.T) {
 
 		newLM := lm.Add(48 * time.Hour)
 
+		h := http.Header{}
+		h.Set("ETag", `"v2"`)
+		h.Set("Last-Modified", newLM.Format(http.TimeFormat))
+
 		resp := &http.Response{
 			ContentLength: 200,
-			Header: http.Header{
-				"ETag":          []string{`"v2"`},
-				"Last-Modified": []string{newLM.Format(http.TimeFormat)},
-			},
+			Header:        h,
 		}
 
 		out := refreshFacts(prev, resp)

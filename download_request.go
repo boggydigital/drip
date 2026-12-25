@@ -25,9 +25,6 @@ type DownloadRequest struct {
 	LastModified time.Time
 	// EstimatedSize is consumer-supplied TotalBytes estimate.
 	EstimatedSize int64
-	// BlockSize is the read granularity of the transfer: the number of bytes
-	// requested per io.CopyN call. 0 means the default of 1 MiB.
-	BlockSize int64
 	// Client is used for the probe and the transfer. nil means the
 	// library default client.
 	Client *http.Client
@@ -60,10 +57,6 @@ func validateRequestShape(req *DownloadRequest) error {
 
 	if req.TargetFilename != "" && !filepath.IsLocal(req.TargetFilename) {
 		return ErrTargetNameInvalid(req.TargetFilename)
-	}
-
-	if req.BlockSize < 0 {
-		return ErrBlockSizeNegative
 	}
 
 	if req.EstimatedSize < 0 {

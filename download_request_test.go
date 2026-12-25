@@ -22,7 +22,6 @@ func TestValidateRequestShape(t *testing.T) {
 		{"bad parse", DownloadRequest{Url: "http://[::1"}, "cannot parse URL"},
 		{"target name dotdot", DownloadRequest{Url: "http://x/f", TargetFilename: ".."}, "invalid target name"},
 		{"target name escape", DownloadRequest{Url: "http://x/f", TargetFilename: "../evil"}, "invalid target name"},
-		{"negative block size", DownloadRequest{Url: "http://x/f", BlockSize: -1}, "BlockSize must be >= 0"},
 		{"negative estimated size", DownloadRequest{Url: "http://x/f", EstimatedSize: -5}, "EstimatedSize must be >= 0"},
 	}
 
@@ -47,10 +46,6 @@ func TestValidateRequestShape(t *testing.T) {
 }
 
 func TestValidateRequestShapeSentinels(t *testing.T) {
-
-	if err := validateRequestShape(&DownloadRequest{Url: "http://x/f", BlockSize: -1}); !errors.Is(err, ErrBlockSizeNegative) {
-		t.Errorf("error = %v, want ErrBlockSizeNegative", err)
-	}
 
 	if err := validateRequestShape(&DownloadRequest{Url: "http://x/f", EstimatedSize: -5}); !errors.Is(err, ErrEstimatedSizeNegative) {
 		t.Errorf("error = %v, want ErrEstimatedSizeNegative", err)

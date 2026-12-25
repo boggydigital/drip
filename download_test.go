@@ -278,7 +278,6 @@ func TestDownloadFresh(t *testing.T) {
 	events := collect(t, context.Background(), DownloadRequest{
 		Url:       srv.URL + "/data.bin",
 		TargetDir: dir,
-		BlockSize: 300,
 	})
 
 	wantStatuses(t, events, DetResolving, DetResolved, DetStarting, DetCompleted)
@@ -524,7 +523,6 @@ func TestDownloadResume(t *testing.T) {
 		Url:       srv.URL + "/data.bin",
 		TargetDir: dir,
 		Etag:      `"v1"`,
-		BlockSize: 30,
 	})
 
 	wantStatuses(t, events, DetResolving, DetResolved, DetResuming, DetCompleted)
@@ -572,7 +570,6 @@ func TestDownloadResumeNoValidator(t *testing.T) {
 	events := collect(t, context.Background(), DownloadRequest{
 		Url:       srv.URL + "/data.bin",
 		TargetDir: dir,
-		BlockSize: 50,
 	})
 
 	// No caller validator: the partial is not resumable; restart from zero.
@@ -633,7 +630,6 @@ func TestDownloadResumeServerChanged(t *testing.T) {
 		Url:       srv.URL + "/data.bin",
 		TargetDir: dir,
 		Etag:      `"v1"`,
-		BlockSize: 50,
 	})
 
 	wantStatuses(t, events, DetResolving, DetResolved, DetResuming, DetRestarting, DetCompleted)
@@ -684,7 +680,6 @@ func TestDownloadPartialOversized(t *testing.T) {
 		Url:       srv.URL + "/data.bin",
 		TargetDir: dir,
 		Etag:      `"v1"`,
-		BlockSize: 25,
 	})
 
 	wantStatuses(t, events, DetResolving, DetResolved, DetStarting, DetCompleted)
@@ -742,7 +737,6 @@ func TestDownloadProbe416WithSize(t *testing.T) {
 	events := collect(t, context.Background(), DownloadRequest{
 		Url:       srv.URL + "/data.bin",
 		TargetDir: dir,
-		BlockSize: 100,
 	})
 
 	// The probe learned size 300 without range support: fresh full download.
@@ -885,7 +879,6 @@ func TestDownloadCancelMidTransfer(t *testing.T) {
 	for ev := range Download(ctx, []DownloadRequest{{
 		Url:       srv.URL + "/data.bin",
 		TargetDir: dir,
-		BlockSize: 50,
 	}}, EventsEverySeconds(50*time.Millisecond)) {
 
 		events = append(events, ev)
@@ -964,7 +957,6 @@ func TestDownloadEarlyBreak(t *testing.T) {
 	for ev := range Download(context.Background(), []DownloadRequest{{
 		Url:       srv.URL + "/data.bin",
 		TargetDir: dir,
-		BlockSize: 100,
 	}}, EventsEverySeconds(50*time.Millisecond)) {
 		if ev.Type == DetDownloading && ev.DownloadedBytes > 0 {
 			sawDownloading = true
@@ -1034,7 +1026,6 @@ func TestDownloadTransferInterrupted(t *testing.T) {
 	events := collect(t, context.Background(), DownloadRequest{
 		Url:       srv.URL + "/data.bin",
 		TargetDir: dir,
-		BlockSize: 10,
 	})
 
 	last := events[len(events)-1]
@@ -1091,7 +1082,6 @@ func TestDownloadSizeMismatch(t *testing.T) {
 	events := collect(t, context.Background(), DownloadRequest{
 		Url:       srv.URL + "/data.bin",
 		TargetDir: dir,
-		BlockSize: 30,
 	})
 
 	last := events[len(events)-1]
@@ -1118,7 +1108,6 @@ func TestDownloadInvalidRequests(t *testing.T) {
 		{"bad parse", DownloadRequest{Url: "http://[::1"}, "cannot parse URL"},
 		{"target name dotdot", DownloadRequest{Url: "http://x/f", TargetFilename: ".."}, "invalid target name"},
 		{"target name escape", DownloadRequest{Url: "http://x/f", TargetFilename: "../evil"}, "invalid target name"},
-		{"negative block size", DownloadRequest{Url: "http://x/f", BlockSize: -1}, "BlockSize must be >= 0"},
 		{"negative estimated size", DownloadRequest{Url: "http://x/f", EstimatedSize: -5}, "EstimatedSize must be >= 0"},
 	}
 
@@ -1528,6 +1517,82 @@ func TestBatchAggregateProgress(t *testing.T) {
 
 	if last.Type != DetError || last.Error == nil || !errors.Is(last.Error, ErrCancelled) {
 		t.Fatalf("last event after cancel = %+v", last)
+	}
+}
+
+func TestDownloadSubBlockProgress(t *testing.T) {
+
+	// The body is smaller than any read buffer the library could use, so a
+	// copy that counts only full blocks would report no progress while the
+	// connection is held open. The bytes must surface as they are written.
+	content := bytes.Repeat([]byte("a"), 200)
+
+	stall := make(chan struct{})
+
+	var rec writeRecorder
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+		if r.Header.Get("Range") == "bytes=0-0" {
+			w.Header().Set("Content-Range", "bytes 0-0/500")
+			w.WriteHeader(http.StatusPartialContent)
+			rec.write(r, w, content[:1])
+			return
+		}
+
+		w.Header().Set("Content-Length", "500")
+		w.WriteHeader(http.StatusOK)
+		rec.write(r, w, content)
+
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+
+		<-stall // the body is complete but the connection is held open
+	}))
+
+	t.Cleanup(srv.Close)
+
+	t.Cleanup(func() { close(stall) })
+
+	dir := t.TempDir()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var last DownloadEvent
+
+	sawBytes := false
+
+	for ev := range Download(ctx, []DownloadRequest{{
+		Url:       srv.URL + "/small.bin",
+		TargetDir: dir,
+	}}, EventsEverySeconds(50*time.Millisecond)) {
+
+		last = ev
+
+		if ev.Type == DetDownloading && ev.DownloadedBytes > 0 && !sawBytes {
+			sawBytes = true
+
+			cancel() // the bytes are on disk; stop the held connection
+		}
+	}
+
+	if !sawBytes {
+		t.Fatal("never saw a DetDownloading event with bytes on disk")
+	}
+
+	if last.Type != DetError || last.Error == nil || !errors.Is(last.Error, ErrCancelled) {
+		t.Fatalf("last event after cancel = %+v", last)
+	}
+
+	st, err := os.Stat(filepath.Join(dir, "small.bin") + partialExt)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if st.Size() == 0 {
+		t.Error("partial is empty")
 	}
 }
 
