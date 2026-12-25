@@ -95,7 +95,7 @@ func (t *hygieneRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	}
 
 	if g.initialHttps && req.URL.Scheme == "http" {
-		return nil, ErrInssecureDowngrade(req.URL.String())
+		return nil, fmt.Errorf("%w to %q", ErrInsecureDowngrade, req.URL.String())
 	}
 
 	if req.URL.Host == g.initialHost {
@@ -305,7 +305,7 @@ func (s *runState) downloadOne() {
 	if downloaded < 0 {
 		st, err := os.Stat(s.finalPath())
 		if err != nil {
-			s.emit(DetError, s.downloaded.Load(), ErrStatFinalFailed(err))
+			s.emit(DetError, s.downloaded.Load(), fmt.Errorf("drip: cannot stat final file: %w", err))
 			return
 		}
 
@@ -322,7 +322,7 @@ func (s *runState) probe() (*DownloadResponse, error) {
 
 	httpReq, err := http.NewRequestWithContext(s.guardCtx(), http.MethodGet, s.req.Url, http.NoBody)
 	if err != nil {
-		return nil, ErrBuildRequestFailed("probe", err)
+		return nil, fmt.Errorf("drip: cannot build probe request: %w", err)
 	}
 
 	httpReq.Header.Set("Range", "bytes=0-0")
@@ -334,7 +334,7 @@ func (s *runState) probe() (*DownloadResponse, error) {
 			return nil, ErrCancelled
 		}
 
-		return nil, ErrProbeRequestFailed(err)
+		return nil, fmt.Errorf("drip: probe request failed: %w", err)
 	}
 
 	defer resp.Body.Close() // read-only body; nothing to return.
@@ -356,13 +356,13 @@ func (s *runState) probe() (*DownloadResponse, error) {
 		// N>0 means a known size without range support.
 		total, ok := contentRangeTotal(resp.Header.Get("Content-Range"))
 		if !ok {
-			return nil, ErrContentRangeMalformed(resp.Header.Get("Content-Range"))
+			return nil, fmt.Errorf("%w: 416 response with malformed Content-Range %q", ErrBadRange, resp.Header.Get("Content-Range"))
 		}
 
 		out.Size = total
 		collectValidators(resp, out)
 	default:
-		return nil, ErrHttpStatus(resp.Status)
+		return nil, fmt.Errorf("%w: %s", ErrHttpStatus, resp.Status)
 	}
 
 	s.suggested = suggestedName(resp.Header, resp.Request.URL)
@@ -392,7 +392,7 @@ func (s *runState) decide() (action, int64, error) {
 		finalSize = st.Size()
 		finalMtime = st.ModTime()
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return actionFresh, 0, ErrStatFinalFailed(err)
+		return actionFresh, 0, fmt.Errorf("drip: cannot stat final file: %w", err)
 	}
 
 	var tempExists bool
@@ -402,7 +402,7 @@ func (s *runState) decide() (action, int64, error) {
 		tempExists = true
 		tempSize = st.Size()
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return actionFresh, 0, ErrStatPartialFailed(err)
+		return actionFresh, 0, fmt.Errorf("drip: cannot stat partial file: %w", err)
 	}
 
 	var state finalState
@@ -420,7 +420,7 @@ func (s *runState) decide() (action, int64, error) {
 		if upToDate {
 			if tempExists {
 				if err := os.Remove(s.tempPath()); err != nil {
-					return actionFresh, 0, ErrRemoveStalePartialFailed(err)
+					return actionFresh, 0, fmt.Errorf("drip: cannot remove stale partial: %w", err)
 				}
 			}
 
@@ -458,11 +458,11 @@ func (s *runState) transfer(offset int64) (bool, error) {
 		if offset == 0 {
 			f, err := os.Create(s.tempPath())
 			if err != nil {
-				return false, ErrCreatePartialFailed(err)
+				return false, fmt.Errorf("drip: cannot create partial file: %w", err)
 			}
 
 			if err := f.Close(); err != nil {
-				return false, ErrClosePartialFailed(err)
+				return false, fmt.Errorf("drip: cannot close partial file: %w", err)
 			}
 		}
 
@@ -471,7 +471,7 @@ func (s *runState) transfer(offset int64) (bool, error) {
 
 	temp, err := s.openTemp(offset)
 	if err != nil {
-		return false, ErrOpenPartialFailed(err)
+		return false, fmt.Errorf("drip: cannot open partial file: %w", err)
 	}
 
 	return s.transferWithTemp(offset, temp)
@@ -495,12 +495,12 @@ func (s *runState) transferWithTemp(offset int64, temp *os.File) (stop bool, err
 			return
 		}
 
-		err = errors.Join(err, ErrClosePartialFailed(cerr))
+		err = errors.Join(err, fmt.Errorf("drip: cannot close partial file: %w", cerr))
 	}()
 
 	httpReq, err := http.NewRequestWithContext(s.guardCtx(), http.MethodGet, s.req.Url, http.NoBody)
 	if err != nil {
-		return false, ErrBuildRequestFailed("transfer", err)
+		return false, fmt.Errorf("drip: cannot build transfer request: %w", err)
 	}
 
 	httpReq.Header.Set("Accept-Encoding", "identity")
@@ -519,22 +519,22 @@ func (s *runState) transferWithTemp(offset int64, temp *os.File) (stop bool, err
 			return false, ErrCancelled
 		}
 
-		return false, ErrTransferRequestFailed(err)
+		return false, fmt.Errorf("drip: transfer request failed: %w", err)
 	}
 
 	defer resp.Body.Close() // read-only body; nothing to return.
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return false, ErrHttpStatus(resp.Status)
+		return false, fmt.Errorf("%w: %s", ErrHttpStatus, resp.Status)
 	}
 
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
 		start, ok := contentRangeStart(resp.Header.Get("Content-Range"))
 		if !ok || start != offset {
-			err := ErrBadRangeResponse(start, ok, offset)
+			err := fmt.Errorf("%w: 206 Content-Range start %d (ok %v), want %d", ErrBadRange, start, ok, offset)
 			if rerr := os.Remove(s.tempPath()); rerr != nil {
-				err = errors.Join(err, ErrRemovePartialFailed(rerr))
+				err = errors.Join(err, fmt.Errorf("drip: cannot remove partial: %w", rerr))
 			}
 
 			return false, err
@@ -544,7 +544,7 @@ func (s *runState) transferWithTemp(offset int64, temp *os.File) (stop bool, err
 	case http.StatusOK:
 		// The server is sending the whole file: restart from zero.
 		if err := temp.Truncate(0); err != nil {
-			return false, ErrTruncatePartialFailed(err)
+			return false, fmt.Errorf("drip: cannot truncate partial file: %w", err)
 		}
 
 		if offset > 0 {
@@ -565,11 +565,11 @@ func (s *runState) transferWithTemp(offset int64, temp *os.File) (stop bool, err
 			return false, ErrCancelled
 		}
 
-		return false, ErrTransferFailed(err)
+		return false, fmt.Errorf("drip: transfer failed: %w", err)
 	}
 
 	if err := temp.Sync(); err != nil {
-		return false, ErrSyncPartialFailed(err)
+		return false, fmt.Errorf("drip: cannot sync partial file: %w", err)
 	}
 
 	return false, nil
@@ -607,7 +607,7 @@ func (s *runState) openTemp(offset int64) (*os.File, error) {
 func (s *runState) finalize() error {
 
 	if err := os.Rename(s.tempPath(), s.finalPath()); err != nil {
-		return ErrRenamePartialFailed(err)
+		return fmt.Errorf("drip: cannot rename partial to final file: %w", err)
 	}
 
 	if !s.resp.LastModified.IsZero() {
@@ -675,7 +675,7 @@ func prepareDir(req *DownloadRequest) (string, *url.URL, error) {
 
 	u, err := url.Parse(req.Url)
 	if err != nil {
-		return "", nil, ErrUrlUnparsable(req.Url, err)
+		return "", nil, fmt.Errorf("%w: cannot parse URL %q: %w", ErrInvalidRequest, req.Url, err)
 	}
 
 	dir := req.TargetDir
@@ -683,18 +683,18 @@ func prepareDir(req *DownloadRequest) (string, *url.URL, error) {
 	if dir == "" {
 		wd, err := os.Getwd()
 		if err != nil {
-			return "", nil, ErrWorkingDirUnresolved(err)
+			return "", nil, fmt.Errorf("drip: cannot resolve working directory: %w", err)
 		}
 
 		dir = wd
 	}
 
 	if err := os.MkdirAll(dir, dirMode); err != nil {
-		return "", nil, ErrDirCreateFailed(dir, err)
+		return "", nil, fmt.Errorf("drip: cannot create target directory %q: %w", dir, err)
 	}
 
 	if err := checkWritable(dir); err != nil {
-		return "", nil, ErrDirNotWritable(dir, err)
+		return "", nil, fmt.Errorf("drip: target directory %q is not writable: %w", dir, err)
 	}
 
 	return dir, u, nil
@@ -898,13 +898,13 @@ func verifySize(tempPath string, remoteSize int64) error {
 
 	st, err := os.Stat(tempPath)
 	if err != nil {
-		return ErrStatPartialFailed(err)
+		return fmt.Errorf("drip: cannot stat partial file: %w", err)
 	}
 
 	if st.Size() != remoteSize {
-		err := ErrSizeMismatch(st.Size(), remoteSize)
+		err := fmt.Errorf("%w: got %d bytes, want %d", ErrSizeMismatch, st.Size(), remoteSize)
 		if rerr := os.Remove(tempPath); rerr != nil {
-			err = errors.Join(err, ErrRemovePartialFailed(rerr))
+			err = errors.Join(err, fmt.Errorf("drip: cannot remove partial: %w", rerr))
 		}
 
 		return err

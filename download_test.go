@@ -547,6 +547,51 @@ func TestDownloadResume(t *testing.T) {
 	}
 }
 
+func TestDownloadBadRange(t *testing.T) {
+
+	content := bytes.Repeat([]byte("abcdefghij"), 10) // 100 bytes
+
+	// The transfer GET carries Range: bytes=40-, but the server answers with
+	// a 206 whose Content-Range start does not match the requested offset,
+	// so the partial is unusable: the error must match ErrBadRange and the
+	// partial must be removed.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+		w.Header().Set("ETag", `"v1"`)
+		w.Header().Set("Content-Range", "bytes 0-0/100")
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(content[:1])
+	}))
+
+	t.Cleanup(srv.Close)
+
+	dir := t.TempDir()
+
+	finalPath := filepath.Join(dir, "data.bin")
+
+	if err := os.WriteFile(finalPath+partialExt, content[:40], 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var last DownloadEvent
+
+	for ev := range Download(context.Background(), []DownloadRequest{{
+		Url:       srv.URL + "/data.bin",
+		TargetDir: dir,
+		Etag:      `"v1"`,
+	}}) {
+		last = ev
+	}
+
+	if last.Type != DetError || last.Error == nil || !errors.Is(last.Error, ErrBadRange) {
+		t.Fatalf("last = %+v", last)
+	}
+
+	if _, err := os.Stat(finalPath + partialExt); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("partial not deleted: %v", err)
+	}
+}
+
 func TestDownloadResumeNoValidator(t *testing.T) {
 
 	content := bytes.Repeat([]byte("z"), 100)
@@ -775,6 +820,10 @@ func TestDownloadHTTPError(t *testing.T) {
 
 	if err == nil || !strings.Contains(err.Error(), "unexpected HTTP status: 404") {
 		t.Fatalf("error = %v", err)
+	}
+
+	if !errors.Is(err, ErrHttpStatus) {
+		t.Errorf("error = %v, want ErrHttpStatus matchable", err)
 	}
 }
 
@@ -1088,6 +1137,10 @@ func TestDownloadSizeMismatch(t *testing.T) {
 
 	if last.Type != DetError || last.Error == nil || !strings.Contains(last.Error.Error(), "size mismatch") {
 		t.Fatalf("last = %+v", last)
+	}
+
+	if !errors.Is(last.Error, ErrSizeMismatch) {
+		t.Errorf("error = %v, want ErrSizeMismatch matchable", last.Error)
 	}
 
 	if _, err := os.Stat(finalPath + partialExt); !errors.Is(err, os.ErrNotExist) {

@@ -41,10 +41,13 @@
 //
 // # Errors
 //
-// Terminal DetError events carry a single error defined in errors.go: the
-// message states the cause and carries the "drip: " prefix. Errors are not
-// chained — underlying error text is embedded in the message, so consumers
-// never need to unpack. Branch on the sentinels with errors.Is.
+// Terminal DetError events carry errors defined in errors.go. Branch on the
+// sentinels with errors.Is: ErrInvalidRequest, ErrHttpStatus, ErrBadRange,
+// ErrSizeMismatch, ErrCancelled, ErrNameUnresolved, ErrInsecureDowngrade
+// and ErrTargetConflict. Filesystem and transport errors are wrapped with
+// %w rather than flattened, so their causes stay matchable — os.ErrNotExist,
+// fs.ErrPermission and net.Error timeouts work alongside the sentinels.
+// Every message carries the "drip: " prefix.
 //
 // # Concurrency
 //

@@ -47,7 +47,21 @@ func TestValidateRequestShape(t *testing.T) {
 
 func TestValidateRequestShapeSentinels(t *testing.T) {
 
-	if err := validateRequestShape(&DownloadRequest{Url: "http://x/f", EstimatedSize: -5}); !errors.Is(err, ErrEstimatedSizeNegative) {
-		t.Errorf("error = %v, want ErrEstimatedSizeNegative", err)
+	cases := []DownloadRequest{
+		{},
+		{Url: "ftp://example.com/f"},
+		{Url: "http://"},
+		{Url: "http://[::1"},
+		{Url: "http://x/f", TargetFilename: ".."},
+		{Url: "http://x/f", EstimatedSize: -5},
+	}
+
+	for _, req := range cases {
+
+		err := validateRequestShape(&req)
+
+		if !errors.Is(err, ErrInvalidRequest) {
+			t.Errorf("validateRequestShape(%+v) = %v, want ErrInvalidRequest", req, err)
+		}
 	}
 }

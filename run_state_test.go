@@ -2,6 +2,7 @@ package drip
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"os"
@@ -442,6 +443,8 @@ func TestHygieneRoundTripper(t *testing.T) {
 		t.Error("downgrade not refused")
 	} else if !strings.Contains(err.Error(), "downgrade") {
 		t.Errorf("downgrade error = %v", err)
+	} else if !errors.Is(err, ErrInsecureDowngrade) {
+		t.Errorf("downgrade error = %v, want ErrInsecureDowngrade matchable", err)
 	}
 
 	// No guard: passthrough.

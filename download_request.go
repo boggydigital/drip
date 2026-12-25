@@ -1,6 +1,7 @@
 package drip
 
 import (
+	"fmt"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -44,23 +45,23 @@ func validateRequestShape(req *DownloadRequest) error {
 
 	u, err := url.Parse(req.Url)
 	if err != nil {
-		return ErrUrlUnparsable(req.Url, err)
+		return fmt.Errorf("%w: cannot parse URL %q: %w", ErrInvalidRequest, req.Url, err)
 	}
 
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return ErrUrlSchemeInvalid(u.Scheme)
+		return fmt.Errorf("%w: invalid URL scheme %q", ErrInvalidRequest, u.Scheme)
 	}
 
 	if u.Host == "" {
-		return ErrUrlHostEmpty(req.Url)
+		return fmt.Errorf("%w: invalid URL %q: empty host", ErrInvalidRequest, req.Url)
 	}
 
 	if req.TargetFilename != "" && !filepath.IsLocal(req.TargetFilename) {
-		return ErrTargetNameInvalid(req.TargetFilename)
+		return fmt.Errorf("%w: invalid target name %q", ErrInvalidRequest, req.TargetFilename)
 	}
 
 	if req.EstimatedSize < 0 {
-		return ErrEstimatedSizeNegative
+		return fmt.Errorf("%w: EstimatedSize must be >= 0", ErrInvalidRequest)
 	}
 
 	return nil
