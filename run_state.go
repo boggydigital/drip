@@ -26,10 +26,6 @@ const (
 	fileMode = 0o644
 )
 
-// writeTestPattern is the CreateTemp pattern for the writability probe in
-// checkWritable.
-const writeTestPattern = ".dwt-*"
-
 // defaultMaxConnsPerHost caps the simultaneous connections the library's
 // default client keeps to any single host. It follows the browser-style
 // six-connections-per-host norm: an open connection is cheap for us, but an
@@ -103,9 +99,7 @@ func setCallerHeaders(req *http.Request, custom http.Header) {
 	}
 }
 
-// runState holds the mutable state of one download within a batch. Derived
-// paths (finalPath, tempPath) are computed from stored data, not stored
-// themselves.
+// runState holds the mutable state of one download within a batch.
 type runState struct {
 	ctx                context.Context
 	req                *DownloadRequest
@@ -113,7 +107,7 @@ type runState struct {
 	resp               *DownloadResponse
 	suggested          string
 	downloaded         atomic.Int64
-	dir                string
+	root               *os.Root
 	index              int
 	sizeOnlyValidation bool
 	progress           *batchProgress
@@ -150,14 +144,6 @@ func (s *runState) fileName() string {
 
 	return s.suggested
 }
-
-// finalPath is the destination file path: the resolved target directory
-// joined with the file name.
-func (s *runState) finalPath() string { return filepath.Join(s.dir, s.fileName()) }
-
-// tempPath is the partial file path: the final path plus the partial
-// extension.
-func (s *runState) tempPath() string { return s.finalPath() + partialExt }
 
 // emit sends one event for this download and reports whether the batch is
 // still running.
@@ -197,14 +183,16 @@ func (s *runState) settle() {
 // downloadOne executes the eight stages of one download within a batch.
 func (s *runState) downloadOne() {
 
-	// Stage 1: prepare the directory.
-	dir, err := prepareDir(s.req)
+	// Stage 1: prepare the directory and open it as the run's root.
+	root, err := prepareRoot(s.req)
 	if err != nil {
 		s.emit(DetError, 0, err)
 		return
 	}
 
-	s.dir = dir
+	defer root.Close()
+
+	s.root = root
 	s.client = clientFor(s.req)
 
 	// Stage 2: probe the remote.
@@ -272,7 +260,7 @@ func (s *runState) downloadOne() {
 	}
 
 	// Stage 7: verify size.
-	if err := verifySize(s.tempPath(), s.resp.Size); err != nil {
+	if err := s.verifySize(s.resp.Size); err != nil {
 		s.emit(DetError, s.downloaded.Load(), err)
 		return
 	}
@@ -285,7 +273,7 @@ func (s *runState) downloadOne() {
 
 	downloaded := s.resp.Size
 	if downloaded < 0 {
-		st, err := os.Stat(s.finalPath())
+		st, err := s.root.Stat(s.fileName())
 		if err != nil {
 			s.emit(DetError, s.downloaded.Load(), fmt.Errorf("drip: cannot stat final file: %w", err))
 			return
@@ -371,7 +359,7 @@ func (s *runState) decide() (action, int64, error) {
 	var finalSize int64
 	var finalMtime time.Time
 
-	if st, err := os.Stat(s.finalPath()); err == nil {
+	if st, err := s.root.Stat(s.fileName()); err == nil {
 		finalExists = true
 		finalSize = st.Size()
 		finalMtime = st.ModTime()
@@ -382,7 +370,7 @@ func (s *runState) decide() (action, int64, error) {
 	var tempExists bool
 	var tempSize int64
 
-	if st, err := os.Stat(s.tempPath()); err == nil {
+	if st, err := s.root.Stat(s.fileName() + partialExt); err == nil {
 		tempExists = true
 		tempSize = st.Size()
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -403,7 +391,7 @@ func (s *runState) decide() (action, int64, error) {
 
 		if upToDate {
 			if tempExists {
-				if err := os.Remove(s.tempPath()); err != nil {
+				if err := s.root.Remove(s.fileName() + partialExt); err != nil {
 					return actionFresh, 0, fmt.Errorf("drip: cannot remove stale partial: %w", err)
 				}
 			}
@@ -440,7 +428,7 @@ func (s *runState) transfer(offset int64) (bool, error) {
 	// partial must exist for stage 7 and the rename.
 	if offset == s.resp.Size {
 		if offset == 0 {
-			f, err := os.Create(s.tempPath())
+			f, err := s.root.Create(s.fileName() + partialExt)
 			if err != nil {
 				return false, fmt.Errorf("drip: cannot create partial file: %w", err)
 			}
@@ -519,7 +507,7 @@ func (s *runState) transferWithTemp(offset int64, temp *os.File) (stop bool, err
 		start, ok := contentRangeStart(resp.Header.Get("Content-Range"))
 		if !ok || start != offset {
 			err := fmt.Errorf("%w: 206 Content-Range start %d (ok %v), want %d", ErrBadRange, start, ok, offset)
-			if rerr := os.Remove(s.tempPath()); rerr != nil {
+			if rerr := s.root.Remove(s.fileName() + partialExt); rerr != nil {
 				err = errors.Join(err, fmt.Errorf("drip: cannot remove partial: %w", rerr))
 			}
 
@@ -582,25 +570,24 @@ func (c countingWriter) Write(p []byte) (int, error) {
 // append when resuming.
 func (s *runState) openTemp(offset int64) (*os.File, error) {
 	if offset > 0 {
-		return os.OpenFile(s.tempPath(), os.O_WRONLY|os.O_APPEND|os.O_CREATE, fileMode)
+		return s.root.OpenFile(s.fileName()+partialExt, os.O_WRONLY|os.O_APPEND|os.O_CREATE, fileMode)
 	}
 
-	return os.OpenFile(s.tempPath(), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, fileMode)
+	return s.root.OpenFile(s.fileName()+partialExt, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, fileMode)
 }
 
 // finalize renames the partial to its final path and sets the file's mtime
 // from the server's Last-Modified (stage 8 of downloadOne()).
 func (s *runState) finalize() error {
 
-	if err := os.Rename(s.tempPath(), s.finalPath()); err != nil {
+	if err := s.root.Rename(s.fileName()+partialExt, s.fileName()); err != nil {
 		return fmt.Errorf("drip: cannot rename partial to final file: %w", err)
 	}
 
 	if !s.resp.LastModified.IsZero() {
-		// Setting mtime never fails the run (PRD Stage 8), even though the
-		// server-date freshness check (D) depends on it. The error is
-		// dropped by contract.
-		_ = os.Chtimes(s.finalPath(), s.resp.LastModified, s.resp.LastModified)
+		if err := s.root.Chtimes(s.fileName(), s.resp.LastModified, s.resp.LastModified); err != nil {
+			return fmt.Errorf("drip: cannot set modification time: %w", err)
+		}
 	}
 
 	return nil
@@ -649,53 +636,32 @@ var defaultClient = sync.OnceValue(func() *http.Client {
 	return &http.Client{Transport: t}
 })
 
-// prepareDir resolves and prepares the target directory (stage 1 of
-// downloadOne). Request shape is already validated by validateRequestShape,
-// so this only resolves the directory.
-func prepareDir(req *DownloadRequest) (string, error) {
+// prepareRoot resolves the target directory (stage 1 of downloadOne), creates
+// it when missing, and opens it as an os.Root through which every later file
+// operation runs. Request shape is already validated by validateRequestShape.
+func prepareRoot(req *DownloadRequest) (*os.Root, error) {
 
 	dir := req.TargetDir
 
 	if dir == "" {
 		wd, err := os.Getwd()
 		if err != nil {
-			return "", fmt.Errorf("drip: cannot resolve working directory: %w", err)
+			return nil, fmt.Errorf("drip: cannot resolve working directory: %w", err)
 		}
 
 		dir = wd
 	}
 
 	if err := os.MkdirAll(dir, dirMode); err != nil {
-		return "", fmt.Errorf("drip: cannot create target directory %q: %w", dir, err)
+		return nil, fmt.Errorf("drip: cannot create target directory %q: %w", dir, err)
 	}
 
-	if err := checkWritable(dir); err != nil {
-		return "", fmt.Errorf("drip: target directory %q is not writable: %w", dir, err)
-	}
-
-	return dir, nil
-}
-
-// checkWritable verifies the directory accepts new files by creating and
-// removing a uniquely named probe file.
-func checkWritable(dir string) error {
-
-	f, err := os.CreateTemp(dir, writeTestPattern)
+	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("drip: cannot open target directory %q: %w", dir, err)
 	}
 
-	name := f.Name()
-
-	if err := f.Close(); err != nil {
-		if rerr := os.Remove(name); rerr != nil {
-			return errors.Join(err, rerr)
-		}
-
-		return err
-	}
-
-	return os.Remove(name)
+	return root, nil
 }
 
 // contentRangeTotal parses the total size from a Content-Range header
@@ -866,20 +832,20 @@ func partialResumable(reqEtag string, reqLM time.Time, resp *DownloadResponse, t
 // (stage 7 of downloadOne()). An unknown remote size skips the check. A mismatch
 // deletes the partial; a removal failure is joined into the error so
 // cleanup failures are not silently dropped.
-func verifySize(tempPath string, remoteSize int64) error {
+func (s *runState) verifySize(remoteSize int64) error {
 
 	if remoteSize < 0 {
 		return nil
 	}
 
-	st, err := os.Stat(tempPath)
+	st, err := s.root.Stat(s.fileName() + partialExt)
 	if err != nil {
 		return fmt.Errorf("drip: cannot stat partial file: %w", err)
 	}
 
 	if st.Size() != remoteSize {
 		err := fmt.Errorf("%w: got %d bytes, want %d", ErrSizeMismatch, st.Size(), remoteSize)
-		if rerr := os.Remove(tempPath); rerr != nil {
+		if rerr := s.root.Remove(s.fileName() + partialExt); rerr != nil {
 			err = errors.Join(err, fmt.Errorf("drip: cannot remove partial: %w", rerr))
 		}
 

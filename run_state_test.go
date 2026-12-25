@@ -262,6 +262,13 @@ func TestDecide(t *testing.T) {
 
 			dir := t.TempDir()
 
+			root, err := os.OpenRoot(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			defer root.Close()
+
 			if tc.final >= 0 {
 				if err := os.WriteFile(filepath.Join(dir, "f"), make([]byte, tc.final), 0o644); err != nil {
 					t.Fatal(err)
@@ -276,7 +283,7 @@ func TestDecide(t *testing.T) {
 
 			req := tc.req
 
-			s := &runState{req: &req, resp: tc.resp, dir: dir, suggested: "f"}
+			s := &runState{req: &req, resp: tc.resp, root: root, suggested: "f"}
 
 			gotAction, gotOffset, err := s.decide()
 			if err != nil {
@@ -310,13 +317,20 @@ func TestDecideSizeOnlyValidation(t *testing.T) {
 
 			dir := t.TempDir()
 
+			root, err := os.OpenRoot(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			defer root.Close()
+
 			if err := os.WriteFile(filepath.Join(dir, "f"), make([]byte, tc.final), 0o644); err != nil {
 				t.Fatal(err)
 			}
 
 			req := DownloadRequest{}
 
-			s := &runState{req: &req, resp: tc.resp, dir: dir, suggested: "f", sizeOnlyValidation: true}
+			s := &runState{req: &req, resp: tc.resp, root: root, suggested: "f", sizeOnlyValidation: true}
 
 			gotAction, gotOffset, err := s.decide()
 			if err != nil {
@@ -538,21 +552,5 @@ func TestRunStateFileName(t *testing.T) {
 				t.Errorf("fileName = %q, want %q", got, tc.want)
 			}
 		})
-	}
-}
-
-func TestRunStatePaths(t *testing.T) {
-
-	dir := t.TempDir()
-
-	req := DownloadRequest{}
-	s := &runState{req: &req, dir: dir, suggested: "f"}
-
-	if got, want := s.finalPath(), filepath.Join(dir, "f"); got != want {
-		t.Errorf("finalPath = %q, want %q", got, want)
-	}
-
-	if got, want := s.tempPath(), filepath.Join(dir, "f")+partialExt; got != want {
-		t.Errorf("tempPath = %q, want %q", got, want)
 	}
 }
