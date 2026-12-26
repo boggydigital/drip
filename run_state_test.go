@@ -62,6 +62,7 @@ func TestSuggestedName(t *testing.T) {
 		{"", "/downloads/", ""},
 		{"", "/", ""},
 		{"", "/..", ""},
+		{"", "/.", ""},
 		{"", "/a/./b", "b"},
 		{`attachment; filename="cd.zip"`, "/url.zip", "cd.zip"},
 		{"", "/a/b/", ""},

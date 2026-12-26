@@ -86,6 +86,7 @@ type downloadConfig struct {
 	maxDownloads       int
 	eventsEvery        time.Duration
 	sizeOnlyValidation bool
+	fs                 *fsOps
 }
 
 // MaxDownloads caps how many downloads run at the same time. Values outside
@@ -108,6 +109,12 @@ func EventsEvery(d time.Duration) DownloadOption {
 // a file is reported DetExistsUnverified.
 func SizeOnlyValidation() DownloadOption {
 	return func(c *downloadConfig) { c.sizeOnlyValidation = true }
+}
+
+// withFSOps injects filesystem operation seams for failure-injection tests.
+// It is unexported: production code never replaces the real operations.
+func withFSOps(ops fsOps) DownloadOption {
+	return func(c *downloadConfig) { c.fs = &ops }
 }
 
 // totalBytes sums the batch-aggregate TotalBytes over the run states: the
@@ -232,6 +239,12 @@ func Download(ctx context.Context, reqs []DownloadRequest, opts ...DownloadOptio
 
 		runStates := make([]*runState, numValid)
 
+		ops := defaultFSOps()
+
+		if cfg.fs != nil {
+			ops = *cfg.fs
+		}
+
 		for j, idx := range validIdx {
 
 			rs := &runState{
@@ -241,6 +254,7 @@ func Download(ctx context.Context, reqs []DownloadRequest, opts ...DownloadOptio
 				sizeOnlyValidation: cfg.sizeOnlyValidation,
 				claims:             claims,
 				send:               send,
+				fs:                 ops,
 			}
 			rs.size.Store(sizeUnsettled)
 

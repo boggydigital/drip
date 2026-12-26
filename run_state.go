@@ -42,6 +42,27 @@ const (
 // untouched; set Transport.MaxConnsPerHost on them to impose your own limit.
 const defaultMaxConnsPerHost = 6
 
+// fsOps groups the filesystem operations that finalize and transfer depend
+// on. Failure-injection tests replace individual operations per download
+// through withFSOps; production always runs the real implementations
+// returned by defaultFSOps.
+type fsOps struct {
+	chtimes   func(root *os.Root, name string, atime, mtime time.Time) error
+	syncFile  func(f *os.File) error
+	closeFile func(f *os.File) error
+}
+
+// defaultFSOps returns the real filesystem implementations of the seams.
+func defaultFSOps() fsOps {
+	return fsOps{
+		chtimes: func(root *os.Root, name string, atime, mtime time.Time) error {
+			return root.Chtimes(name, atime, mtime)
+		},
+		syncFile:  func(f *os.File) error { return f.Sync() },
+		closeFile: func(f *os.File) error { return f.Close() },
+	}
+}
+
 // finalState is the classification of an existing final file.
 type finalState int
 
@@ -123,6 +144,7 @@ type runState struct {
 	sizeOnlyValidation bool
 	claims             *targetClaims
 	send               func(DownloadEvent) bool
+	fs                 fsOps
 }
 
 // targetClaims records which target files a batch has claimed so two
@@ -479,9 +501,9 @@ func (s *runState) transfer(offset int64) (stop bool, err error) {
 	}
 
 	defer func() {
-		serr := temp.Sync()
+		serr := s.fs.syncFile(temp)
 
-		cerr := temp.Close()
+		cerr := s.fs.closeFile(temp)
 
 		if serr == nil && cerr == nil {
 			return
@@ -610,7 +632,7 @@ func (s *runState) finalize() error {
 	}
 
 	if !s.resp.LastModified.IsZero() {
-		if err := s.root.Chtimes(s.fileName(), s.resp.LastModified, s.resp.LastModified); err != nil {
+		if err := s.fs.chtimes(s.root, s.fileName(), s.resp.LastModified, s.resp.LastModified); err != nil {
 			return fmt.Errorf("drip: cannot set modification time: %w", err)
 		}
 	}

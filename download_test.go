@@ -1913,6 +1913,164 @@ func TestNoGoroutinesAfterBreak(t *testing.T) {
 	}
 }
 
+func TestChtimesFailure(t *testing.T) {
+
+	// A failing Chtimes in finalize surfaces as a DetError even though the
+	// rename already happened: the final file exists with its content, but
+	// its modification time was never applied. Chtimes on a freshly renamed
+	// valid file essentially never fails, so the test injects a failing
+	// stand-in through withFSOps.
+	content := []byte("payload")
+
+	lastMod := time.Date(2020, time.March, 1, 12, 0, 0, 0, time.UTC)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+		w.Header().Set("Last-Modified", lastMod.Format(http.TimeFormat))
+		w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+		w.WriteHeader(http.StatusOK)
+
+		w.Write(content)
+	}))
+
+	t.Cleanup(srv.Close)
+
+	dir := t.TempDir()
+
+	sentinel := errors.New("injected chtimes failure")
+
+	ops := defaultFSOps()
+	ops.chtimes = func(*os.Root, string, time.Time, time.Time) error { return sentinel }
+
+	var last DownloadEvent
+
+	for ev := range Download(context.Background(), []DownloadRequest{{
+		Url:       srv.URL + "/file",
+		TargetDir: dir,
+	}}, withFSOps(ops)) {
+
+		last = ev
+	}
+
+	if last.Type != DetError || !errors.Is(last.Error, sentinel) {
+		t.Fatalf("last event after injected chtimes failure = %+v", last)
+	}
+
+	got, err := os.ReadFile(filepath.Join(dir, "file"))
+	if err != nil {
+		t.Fatalf("read final file: %v", err)
+	}
+
+	if !bytes.Equal(got, content) {
+		t.Errorf("final content = %q, want %q", got, content)
+	}
+
+	st, err := os.Stat(filepath.Join(dir, "file"))
+	if err != nil {
+		t.Fatalf("stat final file: %v", err)
+	}
+
+	if st.ModTime().Equal(lastMod) {
+		t.Errorf("mtime = %v, want it not set to the server's Last-Modified", st.ModTime())
+	}
+}
+
+func TestPartialSyncFailure(t *testing.T) {
+
+	// Sync failing on the open partial must remove the partial (it may hold
+	// unflushed bytes) and report the injected error; the final file is
+	// never created. A valid descriptor essentially never fails, so the test
+	// injects a failing stand-in through withFSOps.
+	content := []byte("payload")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+		w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+		w.WriteHeader(http.StatusOK)
+
+		w.Write(content)
+	}))
+
+	t.Cleanup(srv.Close)
+
+	dir := t.TempDir()
+
+	sentinel := errors.New("injected sync failure")
+
+	ops := defaultFSOps()
+	ops.syncFile = func(*os.File) error { return sentinel }
+
+	var last DownloadEvent
+
+	for ev := range Download(context.Background(), []DownloadRequest{{
+		Url:       srv.URL + "/file",
+		TargetDir: dir,
+	}}, withFSOps(ops)) {
+
+		last = ev
+	}
+
+	if last.Type != DetError || !errors.Is(last.Error, sentinel) {
+		t.Fatalf("last event after injected sync failure = %+v", last)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, "file")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("final file stat = %v, want not-exist", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, "file"+partialExt)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("partial stat = %v, want not-exist (removed after failed sync)", err)
+	}
+}
+
+func TestPartialCloseFailure(t *testing.T) {
+
+	// Close failing on the open partial must remove the partial and report
+	// the injected error; the final file is never created. A valid
+	// descriptor essentially never fails, so the test injects a failing
+	// stand-in through withFSOps.
+	content := []byte("payload")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+		w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+		w.WriteHeader(http.StatusOK)
+
+		w.Write(content)
+	}))
+
+	t.Cleanup(srv.Close)
+
+	dir := t.TempDir()
+
+	sentinel := errors.New("injected close failure")
+
+	ops := defaultFSOps()
+	ops.closeFile = func(*os.File) error { return sentinel }
+
+	var last DownloadEvent
+
+	for ev := range Download(context.Background(), []DownloadRequest{{
+		Url:       srv.URL + "/file",
+		TargetDir: dir,
+	}}, withFSOps(ops)) {
+
+		last = ev
+	}
+
+	if last.Type != DetError || !errors.Is(last.Error, sentinel) {
+		t.Fatalf("last event after injected close failure = %+v", last)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, "file")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("final file stat = %v, want not-exist", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, "file"+partialExt)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("partial stat = %v, want not-exist (removed after failed close)", err)
+	}
+}
+
 func TestDownloadSubBlockProgress(t *testing.T) {
 
 	// The body is smaller than any read buffer the library could use, so a
