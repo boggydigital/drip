@@ -488,21 +488,34 @@ func (s *runState) transfer(offset int64) (bool, error) {
 // The body is streamed with a single io.Copy through a counting writer, so
 // the download's byte counter advances on every write, not per block.
 // Failures are returned as errors for downloadOne to emit; the only event it
-// emits itself is DetRestarting. The partial file is closed on every path: on
-// an early break the close error is dropped because the consumer is gone and
-// nothing can be reported (contract); otherwise close errors are joined into
-// the returned error.
+// emits itself is DetRestarting. The partial is synced and closed on every
+// path so a retained partial is always flushed. If the sync or close fails
+// the partial may hold unflushed bytes, so it is removed instead of being
+// left for a later run to resume from; that failure is reported unless the
+// consumer already left the sequence, in which case nothing can be reported.
 func (s *runState) transferWithTemp(offset int64, temp *os.File) (stop bool, err error) {
 
 	defer func() {
+		serr := temp.Sync()
+
 		cerr := temp.Close()
-		if cerr == nil || stop {
-			// The consumer ended the sequence early; nothing can be
-			// reported, so the close error is dropped by contract.
+
+		if serr == nil && cerr == nil {
 			return
 		}
 
-		err = errors.Join(err, fmt.Errorf("drip: cannot close partial file: %w", cerr))
+		// Sync or close failed, so the partial may hold unflushed bytes.
+		// Remove it so a later run cannot resume from them, then report
+		// unless the consumer already left the sequence.
+		werr := errors.Join(serr, cerr)
+
+		if rerr := s.root.Remove(s.fileName() + partialExt); rerr != nil {
+			werr = errors.Join(werr, fmt.Errorf("drip: cannot remove partial: %w", rerr))
+		}
+
+		if !stop {
+			err = errors.Join(err, werr)
+		}
 	}()
 
 	httpReq, err := http.NewRequestWithContext(s.ctx, http.MethodGet, s.req.Url, http.NoBody)
@@ -575,10 +588,6 @@ func (s *runState) transferWithTemp(offset int64, temp *os.File) (stop bool, err
 		}
 
 		return false, fmt.Errorf("drip: transfer failed: %w", err)
-	}
-
-	if err := temp.Sync(); err != nil {
-		return false, fmt.Errorf("drip: cannot sync partial file: %w", err)
 	}
 
 	return false, nil
