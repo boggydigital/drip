@@ -250,7 +250,7 @@ func (s *runState) downloadOne() {
 
 	// Stage 3: the file name must resolve to a bare local name; fail before
 	// transferring when nothing usable was found.
-	if fn := s.fileName(); fn != filepath.Base(fn) || !filepath.IsLocal(fn) || fn == "." {
+	if fn := s.fileName(); !isBareName(fn) {
 		s.emit(DetError, 0, ErrNameUnresolved)
 		return
 	}
@@ -747,6 +747,14 @@ func contentRangeStart(header string) (int64, bool) {
 	return 0, false
 }
 
+// isBareName reports whether fn is a bare local file name: a single entry
+// (fn == filepath.Base(fn)), valid as a local name on this platform, and not
+// ".". Suggested names are stripped to their base first (RFC 6266);
+// caller-supplied names are rejected when the gate fails.
+func isBareName(fn string) bool {
+	return fn == filepath.Base(fn) && filepath.IsLocal(fn) && fn != "."
+}
+
 // suggestedName resolves the file name from Content-Disposition, falling
 // back to the last segment of the resolved URL path. It returns "" when
 // nothing usable is found.
@@ -765,7 +773,7 @@ func suggestedName(h http.Header, u *url.URL) string {
 
 	seg := path.Base(p)
 
-	if filepath.IsLocal(seg) && seg != "." {
+	if isBareName(seg) {
 		return seg
 	}
 
@@ -791,7 +799,7 @@ func contentDispositionFilename(h http.Header) string {
 	}
 
 	// Drop any path parts (RFC 6266), then require a bare local name.
-	if fn := filepath.Base(params["filename"]); filepath.IsLocal(fn) && fn != "." {
+	if fn := filepath.Base(params["filename"]); isBareName(fn) {
 		return fn
 	}
 

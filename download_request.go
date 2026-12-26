@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"time"
 )
 
@@ -57,7 +56,7 @@ func validateRequestShape(req *DownloadRequest) error {
 		return fmt.Errorf("%w: invalid URL %q: empty host", ErrInvalidRequest, req.Url)
 	}
 
-	if fn := req.TargetFilename; fn != "" && (fn != filepath.Base(fn) || !filepath.IsLocal(fn) || fn == ".") {
+	if fn := req.TargetFilename; fn != "" && !isBareName(fn) {
 		return fmt.Errorf("%w: invalid target name %q", ErrInvalidRequest, req.TargetFilename)
 	}
 

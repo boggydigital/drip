@@ -272,9 +272,12 @@ func Download(ctx context.Context, reqs []DownloadRequest, opts ...DownloadOptio
 
 		close(queue)
 
-		// A fixed pool of maxDownloads workers pulls positions off the
-		// queue and runs each download to completion.
-		for w := 0; w < cfg.maxDownloads; w++ {
+		// A pool of min(maxDownloads, numValid) workers pulls positions
+		// off the queue and runs each download to completion; extra
+		// workers would only exit immediately.
+		workers := min(cfg.maxDownloads, numValid)
+
+		for w := 0; w < workers; w++ {
 			wg.Go(func() {
 				for j := range queue {
 					rs := runStates[j]
