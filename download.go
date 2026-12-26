@@ -11,9 +11,9 @@
 // slice. The lone exception is DetDownloading: it is a batch-aggregate
 // progress event (Index -1, no Request) emitted every EventsEverySeconds,
 // reporting the total bytes downloaded across all downloads. Its TotalBytes is
-// the summed remote size once every download has learned its size, and -1
-// (indeterminate, like a browser showing bytes-only progress) while any size
-// is unknown or not yet settled.
+// the summed remote size once every download has settled its size, and -1
+// (indeterminate, like a browser showing bytes-only progress) while any size is
+// still unsettled; a download that settles with an unknown size contributes 0.
 //
 // # State contract
 //
@@ -117,19 +117,14 @@ func SizeOnlyValidation() DownloadOption {
 type batchProgress struct {
 	total        int // number of downloads in the batch
 	expectedSum  atomic.Int64
-	unknownCount atomic.Int64
 	settledCount atomic.Int64
 }
 
 // totalBytes reports the batch-aggregate TotalBytes: the summed remote size
-// once every download has settled a known size, and -1 (indeterminate) while
-// any download's size is unknown or not yet settled.
+// once every download has settled, and -1 (indeterminate) while any size is
+// still unsettled. A download that settles with an unknown size contributes 0.
 func (p *batchProgress) totalBytes() int64 {
 	if p.settledCount.Load() < int64(p.total) {
-		return -1
-	}
-
-	if p.unknownCount.Load() > 0 {
 		return -1
 	}
 
@@ -202,12 +197,19 @@ func Download(ctx context.Context, reqs []DownloadRequest, opts ...DownloadOptio
 		}
 
 		// The batch runs under a cancellable context so a consumer break
-		// stops every download.
+		// stops every download. Cleanup cancels first, then waits for
+		// every download goroutine, so the sequence never returns while a
+		// download is still running.
+		var wg sync.WaitGroup
 		runCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
+		defer func() {
+			cancel()
+			wg.Wait()
+		}()
 
 		events := make(chan DownloadEvent)
 		progress := &batchProgress{total: numValid}
+		claims := &targetClaims{m: make(map[string]int)}
 
 		// abort is closed when the consumer leaves the sequence early. Sends
 		// unblock on it, not on the context: a caller cancellation must still
@@ -227,7 +229,6 @@ func Download(ctx context.Context, reqs []DownloadRequest, opts ...DownloadOptio
 			}
 		}
 
-		var wg sync.WaitGroup
 		sem := make(chan struct{}, cfg.maxDownloads)
 		runStates := make([]*runState, numValid)
 
@@ -239,6 +240,7 @@ func Download(ctx context.Context, reqs []DownloadRequest, opts ...DownloadOptio
 				index:              idx,
 				sizeOnlyValidation: cfg.sizeOnlyValidation,
 				progress:           progress,
+				claims:             claims,
 				send:               send,
 			}
 
@@ -253,8 +255,11 @@ func Download(ctx context.Context, reqs []DownloadRequest, opts ...DownloadOptio
 				case sem <- struct{}{}:
 				case <-runCtx.Done():
 					// Cancelled before starting: report like any cancelled
-					// download so every download still emits its terminal event.
+					// download so every download still emits its terminal
+					// event, and settle so the batch aggregate total can
+					// still resolve.
 					rs.emit(DetError, 0, ErrCancelled)
+					rs.settle()
 					return
 				}
 

@@ -531,6 +531,39 @@ func TestRunStateTotalBytes(t *testing.T) {
 	}
 }
 
+func TestRunStateSettle(t *testing.T) {
+
+	cases := []struct {
+		name        string
+		resp        *DownloadResponse
+		req         DownloadRequest
+		wantSum     int64
+		wantSettled int64
+	}{
+		{"known size", &DownloadResponse{Size: 100}, DownloadRequest{}, 100, 1},
+		{"unknown size with estimate", &DownloadResponse{Size: -1}, DownloadRequest{EstimatedSize: 50}, 50, 1},
+		{"unknown size without estimate", &DownloadResponse{Size: -1}, DownloadRequest{}, 0, 1},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+
+			req := tc.req
+			s := &runState{req: &req, resp: tc.resp, progress: &batchProgress{total: 1}}
+
+			s.settle()
+
+			if got := s.progress.expectedSum.Load(); got != tc.wantSum {
+				t.Errorf("expectedSum = %d, want %d", got, tc.wantSum)
+			}
+
+			if got := s.progress.settledCount.Load(); got != tc.wantSettled {
+				t.Errorf("settledCount = %d, want %d", got, tc.wantSettled)
+			}
+		})
+	}
+}
+
 func TestRunStateFileName(t *testing.T) {
 
 	cases := []struct {

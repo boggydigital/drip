@@ -108,11 +108,21 @@ type runState struct {
 	suggested          string
 	downloaded         atomic.Int64
 	root               *os.Root
+	dir                string
 	index              int
 	sizeOnlyValidation bool
 	progress           *batchProgress
+	claims             *targetClaims
 	settled            bool
 	send               func(DownloadEvent) bool
+}
+
+// targetClaims records which target files a batch has claimed so two
+// downloads resolving to the same file are detected instead of racing. It is
+// safe for concurrent use.
+type targetClaims struct {
+	mu sync.Mutex
+	m  map[string]int
 }
 
 // totalBytes implements the TotalBytes rule: -1 until the probe completes;
@@ -145,6 +155,25 @@ func (s *runState) fileName() string {
 	return s.suggested
 }
 
+// claimTarget claims this download's resolved target file for the batch, so a
+// second download resolving to the same file is reported instead of racing
+// it. It reports false when the file is already claimed.
+func (s *runState) claimTarget() bool {
+
+	key := strings.ToLower(filepath.Join(s.dir, s.fileName()))
+
+	s.claims.mu.Lock()
+	defer s.claims.mu.Unlock()
+
+	if _, taken := s.claims.m[key]; taken {
+		return false
+	}
+
+	s.claims.m[key] = s.index
+
+	return true
+}
+
 // emit sends one event for this download and reports whether the batch is
 // still running.
 func (s *runState) emit(typ DownloadEventType, downloaded int64, err error) bool {
@@ -160,7 +189,7 @@ func (s *runState) emit(typ DownloadEventType, downloaded int64, err error) bool
 }
 
 // settle records this download's size contribution to the batch progress
-// exactly once: its known remote size, or a marker that the size is unknown.
+// exactly once: its total size when known, and 0 when the size is unknown.
 // It is called after the probe and again when the download finishes (a no-op
 // if the probe already settled it).
 func (s *runState) settle() {
@@ -171,10 +200,8 @@ func (s *runState) settle() {
 
 	s.settled = true
 
-	if s.resp != nil && s.resp.Size >= 0 {
-		s.progress.expectedSum.Add(s.resp.Size)
-	} else {
-		s.progress.unknownCount.Add(1)
+	if size := s.totalBytes(); size >= 0 {
+		s.progress.expectedSum.Add(size)
 	}
 
 	s.progress.settledCount.Add(1)
@@ -184,7 +211,7 @@ func (s *runState) settle() {
 func (s *runState) downloadOne() {
 
 	// Stage 1: prepare the directory and open it as the run's root.
-	root, err := prepareRoot(s.req)
+	root, dir, err := prepareRoot(s.req)
 	if err != nil {
 		s.emit(DetError, 0, err)
 		return
@@ -193,6 +220,7 @@ func (s *runState) downloadOne() {
 	defer root.Close()
 
 	s.root = root
+	s.dir = dir
 	s.client = clientFor(s.req)
 
 	// Stage 2: probe the remote.
@@ -213,6 +241,13 @@ func (s *runState) downloadOne() {
 	// transferring when nothing usable was found.
 	if fn := s.fileName(); fn != filepath.Base(fn) || !filepath.IsLocal(fn) || fn == "." {
 		s.emit(DetError, 0, ErrNameUnresolved)
+		return
+	}
+
+	// Claim the resolved target so a second download in the batch that
+	// resolves to the same file is reported instead of racing it.
+	if !s.claimTarget() {
+		s.emit(DetError, 0, ErrTargetConflict)
 		return
 	}
 
@@ -638,30 +673,32 @@ var defaultClient = sync.OnceValue(func() *http.Client {
 
 // prepareRoot resolves the target directory (stage 1 of downloadOne), creates
 // it when missing, and opens it as an os.Root through which every later file
-// operation runs. Request shape is already validated by validateRequestShape.
-func prepareRoot(req *DownloadRequest) (*os.Root, error) {
+// operation runs. It also returns the resolved directory, which seeds the
+// batch's target-claim key. Request shape is already validated by
+// validateRequestShape.
+func prepareRoot(req *DownloadRequest) (*os.Root, string, error) {
 
 	dir := req.TargetDir
 
 	if dir == "" {
 		wd, err := os.Getwd()
 		if err != nil {
-			return nil, fmt.Errorf("drip: cannot resolve working directory: %w", err)
+			return nil, "", fmt.Errorf("drip: cannot resolve working directory: %w", err)
 		}
 
 		dir = wd
 	}
 
 	if err := os.MkdirAll(dir, dirMode); err != nil {
-		return nil, fmt.Errorf("drip: cannot create target directory %q: %w", dir, err)
+		return nil, "", fmt.Errorf("drip: cannot create target directory %q: %w", dir, err)
 	}
 
 	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return nil, fmt.Errorf("drip: cannot open target directory %q: %w", dir, err)
+		return nil, "", fmt.Errorf("drip: cannot open target directory %q: %w", dir, err)
 	}
 
-	return root, nil
+	return root, dir, nil
 }
 
 // contentRangeTotal parses the total size from a Content-Range header

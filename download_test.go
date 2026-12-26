@@ -921,6 +921,68 @@ func TestRedirectHeaderInheritance(t *testing.T) {
 	}
 }
 
+func TestRedirectHeaderResentOnReturnHop(t *testing.T) {
+
+	content := []byte("redirected content")
+
+	var mu sync.Mutex
+
+	var gotToken string
+
+	target := &rangeHandler{
+		content: content,
+		onRequest: func(r *http.Request) {
+			if tok := r.Header.Get("X-Token"); tok != "" {
+				mu.Lock()
+				gotToken = tok
+				mu.Unlock()
+			}
+		},
+	}
+
+	// host2 bounces the request back to host1's /target, so the redirect
+	// chain leaves the initial host and returns: host1 -> host2 -> host1.
+	var host1URL string
+
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, host1URL+"/target", http.StatusTemporaryRedirect)
+	}))
+
+	t.Cleanup(srv2.Close)
+
+	mux := http.NewServeMux()
+
+	mux.Handle("/target", target)
+
+	mux.HandleFunc("/start", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, srv2.URL+"/mid", http.StatusTemporaryRedirect)
+	})
+
+	srv1 := httptest.NewServer(mux)
+
+	t.Cleanup(srv1.Close)
+
+	host1URL = srv1.URL
+
+	dir := t.TempDir()
+
+	collect(t, context.Background(), DownloadRequest{
+		Url:       srv1.URL + "/start",
+		TargetDir: dir,
+		Header:    http.Header{"X-Token": []string{"secret"}},
+	})
+
+	mu.Lock()
+
+	token := gotToken
+
+	mu.Unlock()
+
+	if token != "secret" {
+		t.Errorf("return hop to the initial host X-Token = %q, want %q", token, "secret")
+	}
+}
+
 func TestDownloadCancelMidTransfer(t *testing.T) {
 
 	content := bytes.Repeat([]byte("s"), 2000)
@@ -1550,6 +1612,50 @@ func TestDownloadBatch(t *testing.T) {
 	}
 }
 
+func TestDownloadTargetConflict(t *testing.T) {
+
+	content := []byte("conflict content")
+
+	h := &rangeHandler{content: content}
+
+	srv := httptest.NewServer(h)
+
+	t.Cleanup(srv.Close)
+
+	t.Cleanup(func() { h.check(t) })
+
+	dir := t.TempDir()
+
+	// Two requests in one batch resolve to the same target file; the second
+	// must be reported as a conflict instead of racing the first.
+	reqs := []DownloadRequest{
+		{Url: srv.URL + "/a", TargetDir: dir, TargetFilename: "shared.bin"},
+		{Url: srv.URL + "/b", TargetDir: dir, TargetFilename: "shared.bin"},
+	}
+
+	var conflicts, completed int
+
+	for ev := range Download(context.Background(), reqs) {
+		if ev.Type == DetError && errors.Is(ev.Error, ErrTargetConflict) {
+			conflicts++
+		} else if ev.Type == DetCompleted {
+			completed++
+		}
+	}
+
+	if conflicts != 1 {
+		t.Errorf("target conflicts = %d, want 1", conflicts)
+	}
+
+	if completed != 1 {
+		t.Errorf("completed downloads = %d, want 1", completed)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, "shared.bin")); err != nil {
+		t.Errorf("winner file missing: %v", err)
+	}
+}
+
 func TestBatchAggregateProgress(t *testing.T) {
 
 	// The transfer sends one chunk, then holds the connection open so the
@@ -1767,15 +1873,14 @@ func TestBatchProgressTotalBytes(t *testing.T) {
 		name         string
 		total        int
 		expectedSum  int64
-		unknownCount int64
 		settledCount int64
 		want         int64
 	}{
-		{"nothing settled", 2, 100, 0, 0, -1},
-		{"partially settled", 2, 100, 0, 1, -1},
-		{"all settled with unknown size", 2, 100, 1, 2, -1},
-		{"all settled known", 2, 300, 0, 2, 300},
-		{"empty batch", 0, 0, 0, 0, 0},
+		{"nothing settled", 2, 100, 0, -1},
+		{"partially settled", 2, 100, 1, -1},
+		{"all settled with one unknown size", 2, 100, 2, 100},
+		{"all settled known", 2, 300, 2, 300},
+		{"empty batch", 0, 0, 0, 0},
 	}
 
 	for _, tc := range cases {
@@ -1783,7 +1888,6 @@ func TestBatchProgressTotalBytes(t *testing.T) {
 
 			p := &batchProgress{total: tc.total}
 			p.expectedSum.Store(tc.expectedSum)
-			p.unknownCount.Store(tc.unknownCount)
 			p.settledCount.Store(tc.settledCount)
 
 			if got := p.totalBytes(); got != tc.want {
