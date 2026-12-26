@@ -66,7 +66,6 @@ import (
 	"iter"
 	"runtime"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -111,23 +110,27 @@ func SizeOnlyValidation() DownloadOption {
 	return func(c *downloadConfig) { c.sizeOnlyValidation = true }
 }
 
-// batchProgress holds the batch-aggregate progress counters shared by every
-// download in a batch. It is safe for concurrent use.
-type batchProgress struct {
-	total        int // number of downloads in the batch
-	expectedSum  atomic.Int64
-	settledCount atomic.Int64
-}
+// totalBytes sums the batch-aggregate TotalBytes over the run states: the
+// summed remote size once every download has settled, and -1 (indeterminate)
+// while any size is still unsettled. A download that settles with an unknown
+// size contributes 0.
+func totalBytes(runStates []*runState) int64 {
 
-// totalBytes reports the batch-aggregate TotalBytes: the summed remote size
-// once every download has settled, and -1 (indeterminate) while any size is
-// still unsettled. A download that settles with an unknown size contributes 0.
-func (p *batchProgress) totalBytes() int64 {
-	if p.settledCount.Load() < int64(p.total) {
-		return -1
+	total := int64(0)
+
+	for _, rs := range runStates {
+		size := rs.size.Load()
+
+		if size == sizeUnsettled {
+			return -1
+		}
+
+		if size >= 0 {
+			total += size
+		}
 	}
 
-	return p.expectedSum.Load()
+	return total
 }
 
 // Download returns a sequence of events for a batch download of reqs.
@@ -207,7 +210,6 @@ func Download(ctx context.Context, reqs []DownloadRequest, opts ...DownloadOptio
 		}()
 
 		events := make(chan DownloadEvent)
-		progress := &batchProgress{total: numValid}
 		claims := &targetClaims{m: make(map[string]int)}
 
 		// abort is closed when the consumer leaves the sequence early. Sends
@@ -228,7 +230,6 @@ func Download(ctx context.Context, reqs []DownloadRequest, opts ...DownloadOptio
 			}
 		}
 
-		sem := make(chan struct{}, cfg.maxDownloads)
 		runStates := make([]*runState, numValid)
 
 		for j, idx := range validIdx {
@@ -238,39 +239,51 @@ func Download(ctx context.Context, reqs []DownloadRequest, opts ...DownloadOptio
 				req:                &reqCopies[idx],
 				index:              idx,
 				sizeOnlyValidation: cfg.sizeOnlyValidation,
-				progress:           progress,
 				claims:             claims,
 				send:               send,
 			}
+			rs.size.Store(sizeUnsettled)
 
 			runStates[j] = rs
-
-			wg.Add(1)
-
-			go func(rs *runState) {
-				defer wg.Done()
-
-				select {
-				case sem <- struct{}{}:
-				case <-runCtx.Done():
-					// Cancelled before starting: report like any cancelled
-					// download so every download still emits its terminal
-					// event, and settle so the batch aggregate total can
-					// still resolve.
-					rs.emit(DetError, 0, ErrCancelled)
-					rs.settle()
-					return
-				}
-
-				defer func() { <-sem }()
-				defer rs.settle()
-
-				rs.downloadOne()
-			}(rs)
 		}
 
-		// Close the event channel once every download goroutine has exited;
-		// the orchestrator relies on that close to terminate.
+		// Each download's position in runStates is queued once on a
+		// buffered channel; closing it lets the workers drain the queue
+		// and exit.
+		queue := make(chan int, numValid)
+
+		for j := range validIdx {
+			queue <- j
+		}
+
+		close(queue)
+
+		// A fixed pool of maxDownloads workers pulls positions off the
+		// queue and runs each download to completion.
+		for w := 0; w < cfg.maxDownloads; w++ {
+			wg.Go(func() {
+				for j := range queue {
+					rs := runStates[j]
+
+					if runCtx.Err() != nil {
+						// Cancelled before starting: report like any
+						// cancelled download so every download still emits
+						// its terminal event.
+						rs.emit(DetError, 0, ErrCancelled)
+					} else {
+						rs.downloadOne()
+					}
+
+					// A download that never reached the probe stays
+					// unsettled; mark it unknown so the batch aggregate
+					// can still resolve.
+					rs.size.CompareAndSwap(sizeUnsettled, sizeUnknown)
+				}
+			})
+		}
+
+		// Close the event channel once every worker has exited; the
+		// orchestrator relies on that close to terminate.
 		go func() {
 			wg.Wait()
 			close(events)
@@ -314,7 +327,7 @@ func Download(ctx context.Context, reqs []DownloadRequest, opts ...DownloadOptio
 					Index:           -1,
 					Type:            DetDownloading,
 					DownloadedBytes: downloaded,
-					TotalBytes:      progress.totalBytes(),
+					TotalBytes:      totalBytes(runStates),
 				}) {
 					close(abort) // consumer gone: unblock in-flight sends
 					return

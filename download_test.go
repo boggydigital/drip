@@ -1867,30 +1867,32 @@ func TestDefaultConcurrencyBounds(t *testing.T) {
 	}
 }
 
-func TestBatchProgressTotalBytes(t *testing.T) {
+func TestTotalBytes(t *testing.T) {
 
 	cases := []struct {
-		name         string
-		total        int
-		expectedSum  int64
-		settledCount int64
-		want         int64
+		name  string
+		sizes []int64
+		want  int64
 	}{
-		{"nothing settled", 2, 100, 0, -1},
-		{"partially settled", 2, 100, 1, -1},
-		{"all settled with one unknown size", 2, 100, 2, 100},
-		{"all settled known", 2, 300, 2, 300},
-		{"empty batch", 0, 0, 0, 0},
+		{"nothing settled", []int64{sizeUnsettled, sizeUnsettled}, -1},
+		{"partially settled", []int64{100, sizeUnsettled}, -1},
+		{"all settled with one unknown size", []int64{100, sizeUnknown}, 100},
+		{"all settled known", []int64{100, 200}, 300},
+		{"empty batch", []int64{}, 0},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 
-			p := &batchProgress{total: tc.total}
-			p.expectedSum.Store(tc.expectedSum)
-			p.settledCount.Store(tc.settledCount)
+			runStates := make([]*runState, len(tc.sizes))
 
-			if got := p.totalBytes(); got != tc.want {
+			for i, size := range tc.sizes {
+				rs := &runState{}
+				rs.size.Store(size)
+				runStates[i] = rs
+			}
+
+			if got := totalBytes(runStates); got != tc.want {
 				t.Errorf("totalBytes = %d, want %d", got, tc.want)
 			}
 		})

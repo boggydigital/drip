@@ -533,32 +533,37 @@ func TestRunStateTotalBytes(t *testing.T) {
 
 func TestRunStateSettle(t *testing.T) {
 
+	// A download settles its size at probe time (known size, estimate
+	// fallback, or unknown); the end-of-download guarantee marks a download
+	// that never probed as unknown and leaves settled sizes untouched.
 	cases := []struct {
-		name        string
-		resp        *DownloadResponse
-		req         DownloadRequest
-		wantSum     int64
-		wantSettled int64
+		name     string
+		resp     *DownloadResponse
+		req      DownloadRequest
+		probed   bool
+		wantSize int64
 	}{
-		{"known size", &DownloadResponse{Size: 100}, DownloadRequest{}, 100, 1},
-		{"unknown size with estimate", &DownloadResponse{Size: -1}, DownloadRequest{EstimatedSize: 50}, 50, 1},
-		{"unknown size without estimate", &DownloadResponse{Size: -1}, DownloadRequest{}, 0, 1},
+		{"known size", &DownloadResponse{Size: 100}, DownloadRequest{}, true, 100},
+		{"unknown size with estimate", &DownloadResponse{Size: -1}, DownloadRequest{EstimatedSize: 50}, true, 50},
+		{"unknown size without estimate", &DownloadResponse{Size: -1}, DownloadRequest{}, true, sizeUnknown},
+		{"never probed settles unknown", nil, DownloadRequest{}, false, sizeUnknown},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 
 			req := tc.req
-			s := &runState{req: &req, resp: tc.resp, progress: &batchProgress{total: 1}}
+			s := &runState{req: &req, resp: tc.resp}
+			s.size.Store(sizeUnsettled)
 
-			s.settle()
-
-			if got := s.progress.expectedSum.Load(); got != tc.wantSum {
-				t.Errorf("expectedSum = %d, want %d", got, tc.wantSum)
+			if tc.probed {
+				s.size.Store(s.totalBytes())
 			}
 
-			if got := s.progress.settledCount.Load(); got != tc.wantSettled {
-				t.Errorf("settledCount = %d, want %d", got, tc.wantSettled)
+			s.size.CompareAndSwap(sizeUnsettled, sizeUnknown)
+
+			if got := s.size.Load(); got != tc.wantSize {
+				t.Errorf("size = %d, want %d", got, tc.wantSize)
 			}
 		})
 	}

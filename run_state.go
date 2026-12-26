@@ -26,6 +26,15 @@ const (
 	fileMode = 0o644
 )
 
+const (
+	// sizeUnsettled marks a download whose remote size has not settled yet;
+	// the batch aggregate stays indeterminate while any download holds it.
+	sizeUnsettled int64 = -2
+	// sizeUnknown marks a download that settled without a known size; it
+	// contributes 0 to the batch aggregate.
+	sizeUnknown int64 = -1
+)
+
 // defaultMaxConnsPerHost caps the simultaneous connections the library's
 // default client keeps to any single host. It follows the browser-style
 // six-connections-per-host norm: an open connection is cheap for us, but an
@@ -107,13 +116,12 @@ type runState struct {
 	resp               *DownloadResponse
 	suggested          string
 	downloaded         atomic.Int64
+	size               atomic.Int64
 	root               *os.Root
 	dir                string
 	index              int
 	sizeOnlyValidation bool
-	progress           *batchProgress
 	claims             *targetClaims
-	settled            bool
 	send               func(DownloadEvent) bool
 }
 
@@ -188,25 +196,6 @@ func (s *runState) emit(typ DownloadEventType, downloaded int64, err error) bool
 	})
 }
 
-// settle records this download's size contribution to the batch progress
-// exactly once: its total size when known, and 0 when the size is unknown.
-// It is called after the probe and again when the download finishes (a no-op
-// if the probe already settled it).
-func (s *runState) settle() {
-
-	if s.settled {
-		return
-	}
-
-	s.settled = true
-
-	if size := s.totalBytes(); size >= 0 {
-		s.progress.expectedSum.Add(size)
-	}
-
-	s.progress.settledCount.Add(1)
-}
-
 // downloadOne executes the eight stages of one download within a batch.
 func (s *runState) downloadOne() {
 
@@ -235,7 +224,7 @@ func (s *runState) downloadOne() {
 	}
 
 	s.resp = resp
-	s.settle()
+	s.size.Store(s.totalBytes())
 
 	// Stage 3: the file name must resolve to a bare local name; fail before
 	// transferring when nothing usable was found.
