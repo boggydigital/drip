@@ -456,7 +456,15 @@ func (s *runState) decide() (action, int64, error) {
 // returned as errors for downloadOne to emit. It reports stop when the
 // consumer ended the sequence early; in that case no error is returned and the
 // partial is kept.
-func (s *runState) transfer(offset int64) (bool, error) {
+//
+// The body is streamed with a single io.Copy through a counting writer, so
+// the download's byte counter advances on every write, not per block. The
+// partial is synced and closed on every path so a retained partial is always
+// flushed. If the sync or close fails the partial may hold unflushed bytes,
+// so it is removed instead of being left for a later run to resume from;
+// that failure is reported unless the consumer already left the sequence, in
+// which case nothing can be reported.
+func (s *runState) transfer(offset int64) (stop bool, err error) {
 
 	// The partial is already complete: verify and finalize as-is.
 	// offset == 0 with size 0 covers fresh empty downloads; the empty
@@ -480,20 +488,6 @@ func (s *runState) transfer(offset int64) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("drip: cannot open partial file: %w", err)
 	}
-
-	return s.transferWithTemp(offset, temp)
-}
-
-// transferWithTemp runs the request, reconcile and stream phases of stage 6.
-// The body is streamed with a single io.Copy through a counting writer, so
-// the download's byte counter advances on every write, not per block.
-// Failures are returned as errors for downloadOne to emit; the only event it
-// emits itself is DetRestarting. The partial is synced and closed on every
-// path so a retained partial is always flushed. If the sync or close fails
-// the partial may hold unflushed bytes, so it is removed instead of being
-// left for a later run to resume from; that failure is reported unless the
-// consumer already left the sequence, in which case nothing can be reported.
-func (s *runState) transferWithTemp(offset int64, temp *os.File) (stop bool, err error) {
 
 	defer func() {
 		serr := temp.Sync()
@@ -592,7 +586,7 @@ func (s *runState) transferWithTemp(offset int64, temp *os.File) (stop bool, err
 }
 
 // countingWriter counts the bytes written to the wrapped writer into n.
-// transferWithTemp streams the body through it with io.Copy, so the
+// transfer streams the body through it with io.Copy, so the
 // download's byte counter advances on every write: progress reflects bytes
 // on disk even while the body is still streaming or the connection stalls.
 type countingWriter struct {
