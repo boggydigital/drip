@@ -546,10 +546,6 @@ func (s *runState) transferWithTemp(offset int64, temp *os.File) (stop bool, err
 
 	defer resp.Body.Close() // read-only body; nothing to return.
 
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return false, fmt.Errorf("%w: %s", ErrHttpStatus, resp.Status)
-	}
-
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
 		start, ok := contentRangeStart(resp.Header.Get("Content-Range"))
@@ -580,6 +576,8 @@ func (s *runState) transferWithTemp(offset int64, temp *os.File) (stop bool, err
 				return true, nil
 			}
 		}
+	default:
+		return false, fmt.Errorf("%w: %s", ErrHttpStatus, resp.Status)
 	}
 
 	if _, err := io.Copy(countingWriter{w: temp, n: &s.downloaded}, resp.Body); err != nil {
@@ -816,28 +814,17 @@ func ifRangeValue(reqEtag string, reqLM time.Time, resp *DownloadResponse) strin
 // and whether all applicable pairs passed.
 func callerCheck(reqEtag string, reqLM time.Time, srvEtag string, srvLM time.Time) (applies, passes bool) {
 
-	applies = false
-	fails := false
+	etagApplies := reqEtag != "" && srvEtag != ""
+	lmApplies := !reqLM.IsZero() && !srvLM.IsZero()
 
-	if reqEtag != "" && srvEtag != "" {
-		applies = true
-		if reqEtag != srvEtag {
-			fails = true
-		}
-	}
-
-	if !reqLM.IsZero() && !srvLM.IsZero() {
-		applies = true
-		if !reqLM.Truncate(time.Second).Equal(srvLM.Truncate(time.Second)) {
-			fails = true
-		}
-	}
-
-	if !applies {
+	if !etagApplies && !lmApplies {
 		return false, false
 	}
 
-	return true, !fails
+	etagPasses := !etagApplies || reqEtag == srvEtag
+	lmPasses := !lmApplies || reqLM.Truncate(time.Second).Equal(srvLM.Truncate(time.Second))
+
+	return true, etagPasses && lmPasses
 }
 
 // finalClassify classifies an existing final file. Up to date requires an
@@ -848,22 +835,33 @@ func callerCheck(reqEtag string, reqLM time.Time, srvEtag string, srvLM time.Tim
 func finalClassify(reqEtag string, reqLM time.Time, resp *DownloadResponse, finalSize int64, finalMtime time.Time) finalState {
 
 	cApplies, cPasses := callerCheck(reqEtag, reqLM, resp.Etag, resp.LastModified)
-	dApplies := !cApplies && !resp.LastModified.IsZero()
-	dPasses := dApplies && finalMtime.Truncate(time.Second).Equal(resp.LastModified.Truncate(time.Second))
-	sApplies := resp.Size >= 0
-	sFails := sApplies && finalSize != resp.Size
 
-	identityPasses := (cApplies && cPasses) || (dApplies && dPasses)
-	identityFails := (cApplies && !cPasses) || (dApplies && !dPasses)
+	sizeMismatch := resp.Size >= 0 && finalSize != resp.Size
 
-	switch {
-	case identityFails || sFails:
-		return finalStale
-	case identityPasses && !sFails:
+	// C applies: the caller's Etag is the identity check.
+	if cApplies {
+		if !cPasses || sizeMismatch {
+			return finalStale
+		}
 		return finalUpToDate
-	default:
-		return finalUnverifiable
 	}
+
+	// D applies only when C does not: Last-Modified is the identity check.
+	if !resp.LastModified.IsZero() {
+		mtimeMatch := finalMtime.Truncate(time.Second).Equal(resp.LastModified.Truncate(time.Second))
+		if !mtimeMatch || sizeMismatch {
+			return finalStale
+		}
+		return finalUpToDate
+	}
+
+	// No identity check applies: a size mismatch is still stale, otherwise
+	// the file is unverifiable because size alone is not evidence of identity.
+	if sizeMismatch {
+		return finalStale
+	}
+
+	return finalUnverifiable
 }
 
 // partialResumable reports whether an existing partial can be resumed.

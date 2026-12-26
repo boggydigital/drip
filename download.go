@@ -9,7 +9,7 @@
 //
 // Each event carries the Index of the download it belongs to in the reqs
 // slice. The lone exception is DetDownloading: it is a batch-aggregate
-// progress event (Index -1, no Request) emitted every EventsEverySeconds,
+// progress event (Index -1, no Request) emitted every EventsEvery,
 // reporting the total bytes downloaded across all downloads. Its TotalBytes is
 // the summed remote size once every download has settled its size, and -1
 // (indeterminate, like a browser showing bytes-only progress) while any size is
@@ -64,7 +64,6 @@ package drip
 import (
 	"context"
 	"iter"
-	"maps"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -97,10 +96,10 @@ func MaxDownloads(n int) DownloadOption {
 	return func(c *downloadConfig) { c.maxDownloads = n }
 }
 
-// EventsEverySeconds sets how often the batch-aggregate DetDownloading
+// EventsEvery sets how often the batch-aggregate DetDownloading
 // progress event is emitted. The argument is a time.Duration (for example
 // time.Second); the default is one second.
-func EventsEverySeconds(d time.Duration) DownloadOption {
+func EventsEvery(d time.Duration) DownloadOption {
 	return func(c *downloadConfig) { c.eventsEvery = d }
 }
 
@@ -164,7 +163,7 @@ func Download(ctx context.Context, reqs []DownloadRequest, opts ...DownloadOptio
 
 		for i := range reqs {
 			reqCopies[i] = reqs[i]
-			reqCopies[i].Header = maps.Clone(reqs[i].Header)
+			reqCopies[i].Header = reqs[i].Header.Clone()
 		}
 
 		// Report shape-invalid requests up front, before any download is

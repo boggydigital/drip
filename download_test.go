@@ -1040,7 +1040,7 @@ func TestDownloadCancelMidTransfer(t *testing.T) {
 	for ev := range Download(ctx, []DownloadRequest{{
 		Url:       srv.URL + "/data.bin",
 		TargetDir: dir,
-	}}, EventsEverySeconds(50*time.Millisecond)) {
+	}}, EventsEvery(50*time.Millisecond)) {
 
 		events = append(events, ev)
 
@@ -1118,7 +1118,7 @@ func TestDownloadEarlyBreak(t *testing.T) {
 	for ev := range Download(context.Background(), []DownloadRequest{{
 		Url:       srv.URL + "/data.bin",
 		TargetDir: dir,
-	}}, EventsEverySeconds(50*time.Millisecond)) {
+	}}, EventsEvery(50*time.Millisecond)) {
 		if ev.Type == DetDownloading && ev.DownloadedBytes > 0 {
 			sawDownloading = true
 			break // consumer stops at the first progress with bytes on disk
@@ -1702,7 +1702,7 @@ func TestBatchAggregateProgress(t *testing.T) {
 	for ev := range Download(ctx, []DownloadRequest{{
 		Url:       srv.URL + "/big",
 		TargetDir: dir,
-	}}, EventsEverySeconds(50*time.Millisecond)) {
+	}}, EventsEvery(50*time.Millisecond)) {
 
 		last = ev
 
@@ -1777,7 +1777,7 @@ func TestDownloadSubBlockProgress(t *testing.T) {
 	for ev := range Download(ctx, []DownloadRequest{{
 		Url:       srv.URL + "/small.bin",
 		TargetDir: dir,
-	}}, EventsEverySeconds(50*time.Millisecond)) {
+	}}, EventsEvery(50*time.Millisecond)) {
 
 		last = ev
 
@@ -1906,7 +1906,7 @@ func TestDownloadOptions(t *testing.T) {
 		t.Errorf("maxDownloads = %d, want 3", c.maxDownloads)
 	}
 
-	EventsEverySeconds(2 * time.Second)(c)
+	EventsEvery(2 * time.Second)(c)
 	if c.eventsEvery != 2*time.Second {
 		t.Errorf("eventsEvery = %v, want 2s", c.eventsEvery)
 	}

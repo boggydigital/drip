@@ -17,7 +17,7 @@ const (
 	DetResuming
 	// server ignored the range; DownloadedBytes reset to 0
 	DetRestarting
-	// batch-aggregate progress (Index -1), on the EventsEverySeconds tick
+	// batch-aggregate progress (Index -1), on the EventsEvery tick
 	DetDownloading
 	// terminal: file is at the final path
 	DetCompleted
