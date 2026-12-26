@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1727,6 +1728,188 @@ func TestBatchAggregateProgress(t *testing.T) {
 
 	if last.Type != DetError || last.Error == nil || !errors.Is(last.Error, ErrCancelled) {
 		t.Fatalf("last event after cancel = %+v", last)
+	}
+}
+
+func TestCancelWhileWaiting(t *testing.T) {
+
+	// With MaxDownloads(2) only two of four stalled downloads can run; the
+	// rest wait for a slot. Cancelling must not strand the waiters: every
+	// download still emits exactly one terminal event and settles its size,
+	// so the batch aggregate can resolve. The settle guarantee itself is
+	// unit-tested in TestRunStateSettle.
+	content := bytes.Repeat([]byte("a"), 500)
+
+	stall := make(chan struct{})
+
+	var rec writeRecorder
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+		if r.Header.Get("Range") == "bytes=0-0" {
+			w.Header().Set("Content-Range", "bytes 0-0/500")
+			w.WriteHeader(http.StatusPartialContent)
+			rec.write(r, w, content[:1])
+			return
+		}
+
+		w.Header().Set("Content-Length", "500")
+		w.WriteHeader(http.StatusOK)
+		rec.write(r, w, content[:200])
+
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+
+		<-stall // hold the transfer open until the test cancels
+	}))
+
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(stall) })
+
+	dir := t.TempDir()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	reqs := []DownloadRequest{
+		{Url: srv.URL + "/a", TargetDir: dir},
+		{Url: srv.URL + "/b", TargetDir: dir},
+		{Url: srv.URL + "/c", TargetDir: dir},
+		{Url: srv.URL + "/d", TargetDir: dir},
+	}
+
+	resolved := map[int]bool{}
+	terminals := map[int]int{}
+	sawWaitingAggregate := false
+
+	for ev := range Download(ctx, reqs, MaxDownloads(2), EventsEvery(10*time.Millisecond)) {
+
+		if ev.Type == DetResolved {
+			resolved[ev.Index] = true
+			continue
+		}
+
+		// Once both runners settled and the waiters have not, the aggregate
+		// is indeterminate; that event is the deterministic point to cancel.
+		if ev.Type == DetDownloading && len(resolved) == 2 && ev.TotalBytes == -1 && !sawWaitingAggregate {
+			sawWaitingAggregate = true
+			cancel()
+		}
+
+		if terminalType(ev.Type) {
+			terminals[ev.Index]++
+
+			if ev.Type != DetError || !errors.Is(ev.Error, ErrCancelled) {
+				t.Errorf("download %d terminal = %v (%v), want DetError with ErrCancelled", ev.Index, ev.Type, ev.Error)
+			}
+		}
+	}
+
+	if !sawWaitingAggregate {
+		t.Fatal("never saw an indeterminate aggregate while downloads waited")
+	}
+
+	if !resolved[0] || !resolved[1] || len(resolved) != 2 {
+		t.Errorf("downloads that ran = %v, want indexes 0 and 1", resolved)
+	}
+
+	for i := 0; i < 4; i++ {
+		if terminals[i] != 1 {
+			t.Errorf("download %d terminal events = %d, want 1", i, terminals[i])
+		}
+	}
+}
+
+func TestNoGoroutinesAfterBreak(t *testing.T) {
+
+	// Breaking out of the range loop must leave no batch goroutines behind:
+	// the workers drain the queue through the abort channel and the
+	// cancelled context, and the sequence does not return until they have.
+	// Keep-alives are off so idle-connection goroutines cannot muddy the
+	// count, and the stalled handler watches the request context so server
+	// goroutines die with the client instead of waiting for cleanup.
+	content := bytes.Repeat([]byte("a"), 500)
+
+	stall := make(chan struct{})
+
+	var rec writeRecorder
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+		switch {
+		case r.URL.Path == "/warm":
+			fmt.Fprint(w, "ok")
+		case r.Header.Get("Range") == "bytes=0-0":
+			w.Header().Set("Content-Range", "bytes 0-0/500")
+			w.WriteHeader(http.StatusPartialContent)
+			rec.write(r, w, content[:1])
+		default:
+			w.Header().Set("Content-Length", "500")
+			w.WriteHeader(http.StatusOK)
+			rec.write(r, w, content[:200])
+
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+
+			select {
+			case <-stall:
+			case <-r.Context().Done(): // client gone; die with it
+			}
+		}
+	}))
+
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(stall) })
+
+	dir := t.TempDir()
+
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+
+	// Warm the server so nothing it spawns lazily is mistaken for a leak,
+	// give the warm-up connection's goroutines a moment to exit, then take
+	// the baseline.
+	warmResp, err := client.Get(srv.URL + "/warm")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	warmResp.Body.Close()
+
+	time.Sleep(50 * time.Millisecond)
+
+	baseline := runtime.NumGoroutine()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	reqs := []DownloadRequest{
+		{Url: srv.URL + "/one", TargetDir: dir, Client: client},
+		{Url: srv.URL + "/two", TargetDir: dir, Client: client},
+	}
+
+	// One worker: the first download stalls in transfer, the second waits
+	// for the slot. Leaving after the first event exercises both.
+	for range Download(ctx, reqs, MaxDownloads(1)) {
+
+		if n := runtime.NumGoroutine(); n <= baseline {
+			t.Errorf("batch goroutines not visible while running: %d, baseline %d", n, baseline)
+		}
+
+		break // consumer gone: the batch must unwind completely
+	}
+
+	// The sequence returned only after its workers were waited for; the
+	// channel closer and the torn-down connections finish a moment later.
+	deadline := time.Now().Add(5 * time.Second)
+
+	for runtime.NumGoroutine() > baseline && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if n := runtime.NumGoroutine(); n > baseline {
+		t.Errorf("goroutines leaked after break: %d, baseline %d", n, baseline)
 	}
 }
 
