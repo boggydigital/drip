@@ -209,9 +209,9 @@ func (s *runState) downloadOne() {
 	s.resp = resp
 	s.settle()
 
-	// Stage 3: the file name must resolve to a local name; fail before
+	// Stage 3: the file name must resolve to a bare local name; fail before
 	// transferring when nothing usable was found.
-	if !filepath.IsLocal(s.fileName()) {
+	if fn := s.fileName(); fn != filepath.Base(fn) || !filepath.IsLocal(fn) || fn == "." {
 		s.emit(DetError, 0, ErrNameUnresolved)
 		return
 	}
@@ -716,7 +716,7 @@ func suggestedName(h http.Header, u *url.URL) string {
 
 	seg := path.Base(p)
 
-	if filepath.IsLocal(seg) {
+	if filepath.IsLocal(seg) && seg != "." {
 		return seg
 	}
 
@@ -725,8 +725,9 @@ func suggestedName(h http.Header, u *url.URL) string {
 
 // contentDispositionFilename extracts a usable filename from a
 // Content-Disposition header. An RFC 5987 filename* parameter is decoded
-// into the filename key by mime.ParseMediaType. It returns "" when the
-// header is malformed or the name is not a local file name.
+// into the filename key by mime.ParseMediaType. Path parts are dropped
+// (RFC 6266); the result is "" when the header is malformed or no bare
+// local name remains.
 func contentDispositionFilename(h http.Header) string {
 
 	raw := h.Get("Content-Disposition")
@@ -740,7 +741,8 @@ func contentDispositionFilename(h http.Header) string {
 		return ""
 	}
 
-	if fn := params["filename"]; filepath.IsLocal(fn) {
+	// Drop any path parts (RFC 6266), then require a bare local name.
+	if fn := filepath.Base(params["filename"]); filepath.IsLocal(fn) && fn != "." {
 		return fn
 	}
 

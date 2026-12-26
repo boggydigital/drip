@@ -57,7 +57,7 @@ func validateRequestShape(req *DownloadRequest) error {
 		return fmt.Errorf("%w: invalid URL %q: empty host", ErrInvalidRequest, req.Url)
 	}
 
-	if req.TargetFilename != "" && !filepath.IsLocal(req.TargetFilename) {
+	if fn := req.TargetFilename; fn != "" && (fn != filepath.Base(fn) || !filepath.IsLocal(fn) || fn == ".") {
 		return fmt.Errorf("%w: invalid target name %q", ErrInvalidRequest, req.TargetFilename)
 	}
 

@@ -28,6 +28,8 @@ func TestContentDispositionFilename(t *testing.T) {
 		{"attachment; filename=plain.zip; filename*=UTF-8''%2e%2e", ""},
 		{"attachment; filename*=UTF-8''%2e%2e", ""},
 		{"attachment; filename=..", ""},
+		{`attachment; filename="sub/x.zip"`, "x.zip"},
+		{"attachment; filename=.", ""},
 		{"", ""},
 		{"attachment", ""},
 		{"attachment; garbage; filename=ok.zip", ""},
