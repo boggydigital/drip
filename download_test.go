@@ -581,7 +581,9 @@ func TestDownloadBadRange(t *testing.T) {
 		TargetDir: dir,
 		Etag:      `"v1"`,
 	}}) {
-		last = ev
+		if isTerminal(ev.Type) {
+			last = ev
+		}
 	}
 
 	if last.Type != DetError || last.Error == nil || !errors.Is(last.Error, ErrBadRange) {
@@ -1260,7 +1262,13 @@ func TestDownloadCancelMidTransfer(t *testing.T) {
 		t.Fatal("never reached Downloading")
 	}
 
-	last := events[len(events)-1]
+	var last DownloadEvent
+
+	for _, ev := range events {
+		if isTerminal(ev.Type) {
+			last = ev
+		}
+	}
 
 	if last.Type != DetError || last.Error == nil || !errors.Is(last.Error, ErrCancelled) {
 		t.Fatalf("last event = %+v", last)
@@ -1978,7 +1986,9 @@ func TestDownloadTargetNotDirectory(t *testing.T) {
 	for ev := range Download(context.Background(), []DownloadRequest{
 		{Url: srv.URL + "/a", TargetDir: blocker, TargetFilename: "x.bin"},
 	}) {
-		last = ev
+		if isTerminal(ev.Type) {
+			last = ev
+		}
 	}
 
 	if last.Type != DetError || !strings.Contains(last.Error.Error(), "cannot create target directory") {
@@ -2130,7 +2140,9 @@ func TestBatchAggregateProgress(t *testing.T) {
 		TargetDir: dir,
 	}}, EventsEvery(50*time.Millisecond)) {
 
-		last = ev
+		if isTerminal(ev.Type) {
+			last = ev
+		}
 
 		if ev.Type == DetDownloading && ev.DownloadedBytes > 0 && !sawAggregate {
 			if ev.Index != -1 || ev.Request != nil {
@@ -2153,6 +2165,36 @@ func TestBatchAggregateProgress(t *testing.T) {
 
 	if last.Type != DetError || last.Error == nil || !errors.Is(last.Error, ErrCancelled) {
 		t.Fatalf("last event after cancel = %+v", last)
+	}
+}
+
+func TestBatchFinalAggregateSettlesTotals(t *testing.T) {
+
+	// The batch ends with a settled aggregate: the last event the consumer
+	// receives reports downloaded equal to TotalBytes, so the final totals
+	// are visible instead of a stale mid-batch tick.
+	content := bytes.Repeat([]byte("x"), 1000)
+
+	h := &rangeHandler{content: content}
+
+	srv := newTestServer(t, h)
+
+	dir := t.TempDir()
+
+	var last DownloadEvent
+
+	for ev := range Download(context.Background(), []DownloadRequest{
+		{Url: srv.URL + "/data.bin", TargetDir: dir},
+	}) {
+		last = ev
+	}
+
+	if last.Type != DetDownloading || last.Index != -1 || last.Request != nil {
+		t.Fatalf("last event = %+v, want batch-aggregate DetDownloading", last)
+	}
+
+	if last.DownloadedBytes != last.TotalBytes || last.TotalBytes != int64(len(content)) {
+		t.Errorf("final aggregate downloaded %d, total %d, want %d", last.DownloadedBytes, last.TotalBytes, len(content))
 	}
 }
 
@@ -2386,7 +2428,9 @@ func TestDownloadSubBlockProgress(t *testing.T) {
 		TargetDir: dir,
 	}}, EventsEvery(50*time.Millisecond)) {
 
-		last = ev
+		if isTerminal(ev.Type) {
+			last = ev
+		}
 
 		if ev.Type == DetDownloading && ev.DownloadedBytes > 0 && !sawBytes {
 			sawBytes = true

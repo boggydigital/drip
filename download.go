@@ -288,6 +288,24 @@ func Download(ctx context.Context, reqs []DownloadRequest, opts ...DownloadOptio
 		ticker := time.NewTicker(cfg.eventsEvery)
 		defer ticker.Stop()
 
+		// aggregate builds the batch-aggregate progress event: the summed
+		// downloaded bytes and TotalBytes across all run states.
+		aggregate := func() DownloadEvent {
+
+			downloaded := int64(0)
+
+			for _, rs := range runStates {
+				downloaded += rs.downloaded.Load()
+			}
+
+			return DownloadEvent{
+				Index:           -1,
+				Type:            DetDownloading,
+				DownloadedBytes: downloaded,
+				TotalBytes:      totalBytes(runStates),
+			}
+		}
+
 		terminalCount := 0
 
 		for {
@@ -308,23 +326,17 @@ func Download(ctx context.Context, reqs []DownloadRequest, opts ...DownloadOptio
 					terminalCount++
 
 					if terminalCount == numValid {
+						// Emit the settled aggregate one last time so the
+						// consumer sees the final totals (downloaded equal to
+						// TotalBytes) instead of a stale tick.
+						yield(aggregate())
+
 						return // batch complete
 					}
 				}
 
 			case <-ticker.C:
-				downloaded := int64(0)
-
-				for _, rs := range runStates {
-					downloaded += rs.downloaded.Load()
-				}
-
-				if !yield(DownloadEvent{
-					Index:           -1,
-					Type:            DetDownloading,
-					DownloadedBytes: downloaded,
-					TotalBytes:      totalBytes(runStates),
-				}) {
+				if !yield(aggregate()) {
 					close(abort) // consumer gone: unblock in-flight sends
 					return
 				}
