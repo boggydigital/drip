@@ -169,6 +169,9 @@ func (s *runState) fileName() string {
 // it. It reports false when the file is already claimed.
 func (s *runState) claimTarget() bool {
 
+	// Fold case unconditionally so a case-insensitive match is the
+	// default; on case-sensitive systems a.bin vs A.bin is a false
+	// conflict (accepted).
 	key := filepath.Join(s.dir, s.fileName())
 	key = strings.ToLower(key)
 

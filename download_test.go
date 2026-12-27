@@ -1862,10 +1862,10 @@ func TestDownloadTargetConflict(t *testing.T) {
 
 func TestTargetConflictCaseFold(t *testing.T) {
 
-	// On case-insensitive filesystems (macOS, Windows) names differing
-	// only in case fold to one claim key and the second download
-	// conflicts; on case-sensitive systems they are distinct files and
-	// both download.
+	// The claim key is lowercased unconditionally, so names differing
+	// only in case fold to one key and the second download conflicts —
+	// on case-sensitive systems too (a.bin vs A.bin is a false
+	// conflict, accepted).
 	content := []byte("case content")
 
 	h := &rangeHandler{content: content}
@@ -1893,30 +1893,18 @@ func TestTargetConflictCaseFold(t *testing.T) {
 		}
 	}
 
-	folded := runtime.GOOS == "darwin" || runtime.GOOS == "windows"
-
-	if folded {
-		if conflicts != 1 || completed != 1 {
-			t.Errorf("conflicts = %d, completed = %d, want 1, 1 on case-folding systems", conflicts, completed)
-		}
-
-		// On a case-insensitive filesystem either name finds the
-		// winner's file, so one stat is enough.
-		if _, err := os.Stat(filepath.Join(dir, "a.bin")); err != nil {
-			t.Errorf("winner file missing: %v", err)
-		}
-
-		return
+	if conflicts != 1 || completed != 1 {
+		t.Errorf("conflicts = %d, completed = %d, want 1, 1", conflicts, completed)
 	}
 
-	if conflicts != 0 || completed != 2 {
-		t.Errorf("conflicts = %d, completed = %d, want 0, 2 on case-sensitive systems", conflicts, completed)
-	}
+	// The winner downloaded under one of the two names; the loser
+	// conflicted before writing. Which name won is racy, so either
+	// stat finding the file is enough.
+	_, errA := os.Stat(filepath.Join(dir, "a.bin"))
+	_, errB := os.Stat(filepath.Join(dir, "A.bin"))
 
-	for _, name := range []string{"a.bin", "A.bin"} {
-		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
-			t.Errorf("%s missing: %v", name, err)
-		}
+	if errA != nil && errB != nil {
+		t.Errorf("neither a.bin nor A.bin exists: %v, %v", errA, errB)
 	}
 }
 
