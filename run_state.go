@@ -201,13 +201,21 @@ func (s *runState) emit(typ DownloadEventType, downloaded int64, err error) bool
 	})
 }
 
+// end stores n as both the size and the downloaded count and emits typ as
+// the download's terminal event, so the batch aggregate and the downloaded
+// total agree once every download has ended.
+func (s *runState) end(typ DownloadEventType, n int64, err error) {
+	s.size.Store(n)
+	s.downloaded.Store(n)
+
+	s.emit(typ, n, err)
+}
+
 // fail reports err as the download's terminal event and settles the size to
 // the bytes downloaded so far, so the batch aggregate counts only what
 // actually arrived for a failed download.
 func (s *runState) fail(err error) {
-	s.size.Store(s.downloaded.Load())
-
-	s.emit(DetError, s.downloaded.Load(), err)
+	s.end(DetError, s.downloaded.Load(), err)
 }
 
 // downloadOne executes the eight stages of one download within a batch.
@@ -278,12 +286,10 @@ func (s *runState) downloadOne() {
 	case actionUpToDate:
 		// The file is already complete: count its size as downloaded so
 		// the batch totals agree once every download has ended.
-		s.downloaded.Store(offset)
-		s.emit(DetValidFileExists, offset, nil)
+		s.end(DetValidFileExists, offset, nil)
 		return
 	case actionExistsUnverified:
-		s.downloaded.Store(offset)
-		s.emit(DetExistsUnverified, offset, nil)
+		s.end(DetExistsUnverified, offset, nil)
 		return
 	}
 
@@ -333,7 +339,7 @@ func (s *runState) downloadOne() {
 		downloaded = st.Size()
 	}
 
-	s.emit(DetCompleted, downloaded, nil)
+	s.end(DetCompleted, downloaded, nil)
 }
 
 // probe sends the zero-byte-range GET (stage 2 of downloadOne()) and records what
@@ -541,88 +547,82 @@ func (s *runState) transfer(offset int64) (stop bool, err error) {
 		}
 	}()
 
-	// The probe already fetched the whole file (the server ignored the
-	// Range header), so there is nothing to request: stream the probe
-	// body into the partial. A 200 probe implies a fresh download —
-	// partialResumable requires range support — so the offset is 0; the
-	// check keeps the branch honest if that ever changes.
-	if s.probeBody != nil && offset == 0 {
-		if _, err := io.Copy(countingWriter{w: temp, n: &s.downloaded}, s.probeBody); err != nil {
+	// The probe may already have fetched the whole file (the server
+	// ignored the Range header): stream that body into the partial.
+	// Otherwise issue the transfer request. A 200 probe implies a fresh
+	// download — partialResumable requires range support — so the offset
+	// is 0 and the probe body is only ever used there.
+	body := s.probeBody
+
+	if body == nil {
+		httpReq, err := http.NewRequestWithContext(s.ctx, http.MethodGet, s.req.Url, http.NoBody)
+		if err != nil {
+			return false, fmt.Errorf("drip: cannot build transfer request: %w", err)
+		}
+
+		setCallerHeaders(httpReq, s.req.Header)
+
+		httpReq.Header.Set("Accept-Encoding", "identity")
+
+		if offset > 0 {
+			httpReq.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+
+			if ir := ifRangeValue(s.req.Etag, s.req.LastModified, s.resp); ir != "" {
+				httpReq.Header.Set("If-Range", ir)
+			}
+		}
+
+		resp, err := s.client.Do(httpReq)
+		if err != nil {
 			if s.ctx.Err() != nil {
 				return false, ErrCancelled
 			}
 
-			return false, fmt.Errorf("drip: transfer failed: %w", err)
+			return false, fmt.Errorf("drip: transfer request failed: %w", err)
 		}
 
-		return false, nil
-	}
+		defer resp.Body.Close() // read-only body; nothing to return.
 
-	httpReq, err := http.NewRequestWithContext(s.ctx, http.MethodGet, s.req.Url, http.NoBody)
-	if err != nil {
-		return false, fmt.Errorf("drip: cannot build transfer request: %w", err)
-	}
+		switch resp.StatusCode {
+		case http.StatusPartialContent:
+			start, ok := contentRangeStart(resp.Header.Get("Content-Range"))
+			if !ok || start != offset {
+				// The partial holds bytes from the wrong offset: flag it for
+				// removal in the deferred cleanup, after the close.
+				dropPartial = true
 
-	setCallerHeaders(httpReq, s.req.Header)
-
-	httpReq.Header.Set("Accept-Encoding", "identity")
-
-	if offset > 0 {
-		httpReq.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
-
-		if ir := ifRangeValue(s.req.Etag, s.req.LastModified, s.resp); ir != "" {
-			httpReq.Header.Set("If-Range", ir)
-		}
-	}
-
-	resp, err := s.client.Do(httpReq)
-	if err != nil {
-		if s.ctx.Err() != nil {
-			return false, ErrCancelled
-		}
-
-		return false, fmt.Errorf("drip: transfer request failed: %w", err)
-	}
-
-	defer resp.Body.Close() // read-only body; nothing to return.
-
-	switch resp.StatusCode {
-	case http.StatusPartialContent:
-		start, ok := contentRangeStart(resp.Header.Get("Content-Range"))
-		if !ok || start != offset {
-			// The partial holds bytes from the wrong offset: flag it for
-			// removal in the deferred cleanup, after the close.
-			dropPartial = true
-
-			return false, fmt.Errorf("%w: 206 Content-Range start %d (ok %v), want %d", ErrBadRange, start, ok, offset)
-		}
-
-		// 206 at the requested offset: append to the partial.
-	case http.StatusOK:
-		// The server is sending the whole file: restart from zero.
-		if err := temp.Truncate(0); err != nil {
-			return false, fmt.Errorf("drip: cannot truncate partial file: %w", err)
-		}
-
-		if offset > 0 {
-			// Only a resumed download actually restarts; a fresh one
-			// gets the ordinary 200 with nothing to reconcile.
-			offset = 0
-			s.downloaded.Store(0)
-			s.resp = refreshFacts(s.resp, resp)
-
-			// The refreshed size feeds the batch aggregate.
-			s.size.Store(s.totalBytes())
-
-			if !s.emit(DetRestarting, 0, nil) {
-				return true, nil
+				return false, fmt.Errorf("%w: 206 Content-Range start %d (ok %v), want %d", ErrBadRange, start, ok, offset)
 			}
+
+			// 206 at the requested offset: append to the partial.
+		case http.StatusOK:
+			// The server is sending the whole file: restart from zero.
+			if err := temp.Truncate(0); err != nil {
+				return false, fmt.Errorf("drip: cannot truncate partial file: %w", err)
+			}
+
+			if offset > 0 {
+				// Only a resumed download actually restarts; a fresh one
+				// gets the ordinary 200 with nothing to reconcile.
+				offset = 0
+				s.downloaded.Store(0)
+				s.resp = refreshFacts(s.resp, resp)
+
+				// The refreshed size feeds the batch aggregate.
+				s.size.Store(s.totalBytes())
+
+				if !s.emit(DetRestarting, 0, nil) {
+					return true, nil
+				}
+			}
+		default:
+			return false, fmt.Errorf("%w: %s", ErrHttpStatus, resp.Status)
 		}
-	default:
-		return false, fmt.Errorf("%w: %s", ErrHttpStatus, resp.Status)
+
+		body = resp.Body
 	}
 
-	if _, err := io.Copy(countingWriter{w: temp, n: &s.downloaded}, resp.Body); err != nil {
+	if _, err := io.Copy(countingWriter{w: temp, n: &s.downloaded}, body); err != nil {
 		if s.ctx.Err() != nil {
 			return false, ErrCancelled
 		}

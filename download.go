@@ -14,7 +14,7 @@
 // the summed remote size once every download has settled its size, and -1
 // (indeterminate, like a browser showing bytes-only progress) while any size is
 // unsettled or settled as unknown. Once every download has ended, the
-// downloaded total equals TotalBytes unless it is -1.
+// downloaded total equals TotalBytes.
 //
 // # State contract
 //
@@ -270,15 +270,10 @@ func Download(ctx context.Context, reqs []DownloadRequest, opts ...DownloadOptio
 						// Cancelled before starting: report like any
 						// cancelled download so every download still emits
 						// its terminal event.
-						rs.emit(DetError, 0, ErrCancelled)
+						rs.end(DetError, 0, ErrCancelled)
 					} else {
 						rs.downloadOne()
 					}
-
-					// A download that never reached the probe stays
-					// unsettled; mark it unknown so the batch aggregate
-					// can still resolve.
-					rs.size.CompareAndSwap(sizeUnsettled, sizeUnknown)
 				}
 			})
 		}

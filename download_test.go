@@ -2160,9 +2160,8 @@ func TestCancelWhileWaiting(t *testing.T) {
 
 	// With MaxDownloads(2) only two of four stalled downloads can run; the
 	// rest wait for a slot. Cancelling must not strand the waiters: every
-	// download still emits exactly one terminal event and settles its size,
-	// so the batch aggregate can resolve. The settle guarantee itself is
-	// unit-tested in TestRunStateSettle.
+	// download still emits exactly one terminal event and settles its size
+	// through end, so the batch aggregate can resolve.
 	content := bytes.Repeat([]byte("a"), 500)
 
 	stall := make(chan struct{})
@@ -2525,5 +2524,267 @@ func TestDownloadOptions(t *testing.T) {
 	SizeOnlyValidation()(c)
 	if !c.sizeOnlyValidation {
 		t.Error("sizeOnlyValidation not set")
+	}
+}
+
+func TestNoContentLengthSettlesSizeAtCompletion(t *testing.T) {
+
+	// A download with no Content-Length keeps its size unknown (-1) while
+	// it transfers, so it must not contribute to the batch total until it
+	// ends. At completion the terminal event settles the size to the bytes
+	// downloaded, so the aggregate can count them. downloadOne is driven
+	// directly so the counters can be inspected at the end.
+	content := bytes.Repeat([]byte("u"), 50)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+		w.WriteHeader(http.StatusOK) // no Content-Length: chunked
+
+		w.Write(content[:10])
+
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+
+		w.Write(content[10:])
+	}))
+	t.Cleanup(srv.Close)
+
+	dir := t.TempDir()
+
+	var events []DownloadEvent
+
+	rs := &runState{
+		req: &DownloadRequest{Url: srv.URL + "/data", TargetDir: dir},
+	}
+
+	rs.ctx = context.Background()
+	rs.claims = &targetClaims{m: make(map[string]int)}
+	rs.send = func(ev DownloadEvent) bool {
+		events = append(events, ev)
+
+		return true
+	}
+
+	rs.downloadOne()
+
+	if rs.size.Load() != int64(len(content)) || rs.downloaded.Load() != int64(len(content)) {
+		t.Errorf("size = %d, downloaded = %d, want %d", rs.size.Load(), rs.downloaded.Load(), len(content))
+	}
+
+	if len(events) == 0 {
+		t.Fatal("no events")
+	}
+
+	if got := events[len(events)-1].Type; got != DetCompleted {
+		t.Errorf("last event type = %v, want DetCompleted", got)
+	}
+}
+
+func TestEstimatedSizeCorrectedAtCompletion(t *testing.T) {
+
+	// A download with a wrong EstimatedSize and no Content-Length starts
+	// with the estimate as its size, so the aggregate reports the estimate
+	// while it runs. At completion the terminal event corrects the size to
+	// the bytes actually downloaded, so the aggregate reports the real
+	// size. downloadOne is driven directly so the counters can be inspected
+	// at the end.
+	content := bytes.Repeat([]byte("u"), 50)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+		w.WriteHeader(http.StatusOK) // no Content-Length: chunked
+
+		w.Write(content[:10])
+
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+
+		w.Write(content[10:])
+	}))
+	t.Cleanup(srv.Close)
+
+	dir := t.TempDir()
+
+	var events []DownloadEvent
+
+	rs := &runState{
+		req: &DownloadRequest{Url: srv.URL + "/data", TargetDir: dir, EstimatedSize: 999},
+	}
+
+	rs.ctx = context.Background()
+	rs.claims = &targetClaims{m: make(map[string]int)}
+	rs.send = func(ev DownloadEvent) bool {
+		events = append(events, ev)
+
+		return true
+	}
+
+	rs.downloadOne()
+
+	if rs.size.Load() != int64(len(content)) || rs.downloaded.Load() != int64(len(content)) {
+		t.Errorf("size = %d, downloaded = %d, want %d (estimate corrected)", rs.size.Load(), rs.downloaded.Load(), len(content))
+	}
+
+	if len(events) == 0 {
+		t.Fatal("no events")
+	}
+
+	if got := events[len(events)-1].Type; got != DetCompleted {
+		t.Errorf("last event type = %v, want DetCompleted", got)
+	}
+}
+
+func TestUpToDateNoServerSizeSettlesSize(t *testing.T) {
+
+	// An up-to-date file with no Content-Length from the server has an
+	// unknown probe size (-1), but an Etag match still makes the file up to
+	// date. The terminal event settles the size to the file size, so the
+	// aggregate can count it. downloadOne is driven directly so the counters
+	// can be inspected at the end.
+	const finalSize = 70
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+		w.Header().Set("ETag", `"v1"`)
+		w.WriteHeader(http.StatusOK) // no Content-Length: chunked
+
+		w.Write([]byte{0})
+
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	dir := t.TempDir()
+
+	// The final file already exists: the Etag match makes the download up
+	// to date even though the server reports no size.
+	if err := os.WriteFile(filepath.Join(dir, "data"), bytes.Repeat([]byte("u"), finalSize), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var events []DownloadEvent
+
+	rs := &runState{
+		req: &DownloadRequest{Url: srv.URL + "/data", TargetDir: dir, Etag: `"v1"`},
+	}
+
+	rs.ctx = context.Background()
+	rs.claims = &targetClaims{m: make(map[string]int)}
+	rs.send = func(ev DownloadEvent) bool {
+		events = append(events, ev)
+
+		return true
+	}
+
+	rs.downloadOne()
+
+	if rs.size.Load() != finalSize || rs.downloaded.Load() != finalSize {
+		t.Errorf("size = %d, downloaded = %d, want %d", rs.size.Load(), rs.downloaded.Load(), finalSize)
+	}
+
+	if len(events) == 0 {
+		t.Fatal("no events")
+	}
+
+	if got := events[len(events)-1].Type; got != DetValidFileExists {
+		t.Errorf("last event type = %v, want DetValidFileExists", got)
+	}
+}
+
+func TestCancelBeforeSlotResolvesBatch(t *testing.T) {
+
+	// With MaxDownloads(1) only one download runs at a time and the rest
+	// wait for a slot; cancelling while one runs strands the waiters on the
+	// cancelled-before-start path. Every download must still emit exactly
+	// one terminal event and the batch must resolve, so the cancelled
+	// waiters do not strand it. The batch aggregate is not observable after
+	// cancellation (the batch ends as soon as the last download settles),
+	// so this locks the terminal-event contract; the size settle for the
+	// cancelled path is the end helper the other regression tests cover.
+	content := bytes.Repeat([]byte("a"), 500)
+
+	stall := make(chan struct{})
+
+	var rec writeRecorder
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+		if r.Header.Get("Range") == "bytes=0-0" {
+			w.Header().Set("Content-Range", "bytes 0-0/500")
+			w.WriteHeader(http.StatusPartialContent)
+			rec.write(r, w, content[:1])
+			return
+		}
+
+		w.Header().Set("Content-Length", "500")
+		w.WriteHeader(http.StatusOK)
+		rec.write(r, w, content[:200])
+
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+
+		<-stall // hold the transfer open until the test cancels
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(stall) })
+
+	dir := t.TempDir()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	reqs := []DownloadRequest{
+		{Url: srv.URL + "/a", TargetDir: dir},
+		{Url: srv.URL + "/b", TargetDir: dir},
+		{Url: srv.URL + "/c", TargetDir: dir},
+	}
+
+	resolved := map[int]bool{}
+	terminals := map[int]int{}
+	sawWaitingAggregate := false
+
+	for ev := range Download(ctx, reqs, MaxDownloads(1), EventsEvery(10*time.Millisecond)) {
+
+		if ev.Type == DetResolved {
+			resolved[ev.Index] = true
+
+			continue
+		}
+
+		// Once the running download has resolved and the waiters have not,
+		// the aggregate is indeterminate; that is the deterministic point
+		// to cancel.
+		if ev.Type == DetDownloading && len(resolved) == 1 && ev.TotalBytes == -1 && !sawWaitingAggregate {
+			sawWaitingAggregate = true
+
+			cancel()
+		}
+
+		if terminalType(ev.Type) {
+			terminals[ev.Index]++
+
+			if ev.Type != DetError || !errors.Is(ev.Error, ErrCancelled) {
+				t.Errorf("download %d terminal = %v (%v), want DetError with ErrCancelled", ev.Index, ev.Type, ev.Error)
+			}
+		}
+	}
+
+	if !sawWaitingAggregate {
+		t.Fatal("never saw an indeterminate aggregate while downloads waited")
+	}
+
+	if !resolved[0] || len(resolved) != 1 {
+		t.Errorf("downloads that ran = %v, want index 0", resolved)
+	}
+
+	for i := 0; i < 3; i++ {
+		if terminals[i] != 1 {
+			t.Errorf("download %d terminal events = %d, want 1", i, terminals[i])
+		}
 	}
 }
