@@ -13,7 +13,8 @@
 // reporting the total bytes downloaded across all downloads. Its TotalBytes is
 // the summed remote size once every download has settled its size, and -1
 // (indeterminate, like a browser showing bytes-only progress) while any size is
-// still unsettled; a download that settles with an unknown size contributes 0.
+// unsettled or settled as unknown. Once every download has ended, the
+// downloaded total equals TotalBytes unless it is -1.
 //
 // # State contract
 //
@@ -86,7 +87,6 @@ type downloadConfig struct {
 	maxDownloads       int
 	eventsEvery        time.Duration
 	sizeOnlyValidation bool
-	fs                 *fsOps
 }
 
 // MaxDownloads caps how many downloads run at the same time. Values outside
@@ -111,16 +111,9 @@ func SizeOnlyValidation() DownloadOption {
 	return func(c *downloadConfig) { c.sizeOnlyValidation = true }
 }
 
-// withFSOps injects filesystem operation seams for failure-injection tests.
-// It is unexported: production code never replaces the real operations.
-func withFSOps(ops fsOps) DownloadOption {
-	return func(c *downloadConfig) { c.fs = &ops }
-}
-
 // totalBytes sums the batch-aggregate TotalBytes over the run states: the
 // summed remote size once every download has settled, and -1 (indeterminate)
-// while any size is still unsettled. A download that settles with an unknown
-// size contributes 0.
+// while any size is unsettled or settled as unknown.
 func totalBytes(runStates []*runState) int64 {
 
 	total := int64(0)
@@ -128,13 +121,11 @@ func totalBytes(runStates []*runState) int64 {
 	for _, rs := range runStates {
 		size := rs.size.Load()
 
-		if size == sizeUnsettled {
+		if size < 0 {
 			return -1
 		}
 
-		if size >= 0 {
-			total += size
-		}
+		total += size
 	}
 
 	return total
@@ -239,12 +230,6 @@ func Download(ctx context.Context, reqs []DownloadRequest, opts ...DownloadOptio
 
 		runStates := make([]*runState, numValid)
 
-		ops := defaultFSOps()
-
-		if cfg.fs != nil {
-			ops = *cfg.fs
-		}
-
 		for j, idx := range validIdx {
 
 			rs := &runState{
@@ -254,7 +239,6 @@ func Download(ctx context.Context, reqs []DownloadRequest, opts ...DownloadOptio
 				sizeOnlyValidation: cfg.sizeOnlyValidation,
 				claims:             claims,
 				send:               send,
-				fs:                 ops,
 			}
 			rs.size.Store(sizeUnsettled)
 

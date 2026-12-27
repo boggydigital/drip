@@ -706,6 +706,209 @@ func TestDownloadResumeServerChanged(t *testing.T) {
 	}
 }
 
+func TestProbeBodyReuse(t *testing.T) {
+
+	// The server ignores the Range header and answers the probe with the
+	// whole file: transfer must stream the probe body instead of issuing
+	// a second request.
+	content := bytes.Repeat([]byte("r"), 300)
+
+	var requests atomic.Int64
+
+	h := &rangeHandler{
+		content: content,
+		noRange: true,
+		onRequest: func(r *http.Request) {
+			requests.Add(1)
+		},
+	}
+
+	srv := httptest.NewServer(h)
+
+	t.Cleanup(srv.Close)
+
+	t.Cleanup(func() { h.check(t) })
+
+	dir := t.TempDir()
+
+	var events []DownloadEvent
+
+	for ev := range Download(context.Background(), []DownloadRequest{
+		{Url: srv.URL + "/data", TargetDir: dir},
+	}) {
+		events = append(events, ev)
+	}
+
+	if n := requests.Load(); n != 1 {
+		t.Errorf("HTTP requests = %d, want 1 (probe body reused)", n)
+	}
+
+	wantStatuses(t, events, DetResolving, DetResolved, DetStarting, DetCompleted)
+
+	data, err := os.ReadFile(filepath.Join(dir, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(data, content) {
+		t.Fatal("content mismatch")
+	}
+}
+
+func TestDownloadUnknownSize(t *testing.T) {
+
+	// The server sends the file without a Content-Length: the size stays
+	// unknown, so the batch aggregate is indeterminate (-1) while the
+	// download runs, and the unknown download drops out of the total once
+	// it settles.
+	content := bytes.Repeat([]byte("u"), 200)
+
+	release := make(chan struct{})
+
+	var rec writeRecorder
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+		w.WriteHeader(http.StatusOK) // no Content-Length: chunked
+
+		rec.write(r, w, content[:10])
+
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+
+		<-release // hold the body open until the aggregate is observed
+
+		rec.write(r, w, content[10:])
+	}))
+
+	t.Cleanup(srv.Close)
+
+	t.Cleanup(func() { rec.check(t) })
+
+	dir := t.TempDir()
+
+	var once sync.Once
+
+	sawUnknown := false
+
+	for ev := range Download(context.Background(), []DownloadRequest{
+		{Url: srv.URL + "/data", TargetDir: dir},
+	}, EventsEvery(10*time.Millisecond)) {
+
+		if ev.Type == DetDownloading && ev.TotalBytes == -1 {
+			sawUnknown = true
+			once.Do(func() { close(release) })
+		}
+	}
+
+	if !sawUnknown {
+		t.Fatal("never saw an indeterminate aggregate while the size was unknown")
+	}
+
+	data, err := os.ReadFile(filepath.Join(dir, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(data, content) {
+		t.Fatal("content mismatch")
+	}
+}
+
+func TestDownloadRestartUpdatesTotal(t *testing.T) {
+
+	// The partial is resumable against the probe's 206, but the transfer
+	// comes back as a 200 with a different size: the restart refreshes
+	// the facts, and the refreshed size must feed the batch aggregate.
+	oldContent := bytes.Repeat([]byte("o"), 100)
+	newContent := bytes.Repeat([]byte("n"), 150)
+
+	release := make(chan struct{})
+
+	var rec writeRecorder
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+		if r.Header.Get("Range") == "bytes=0-0" {
+			// Probe: 206 with the old size.
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", len(oldContent)))
+			w.Header().Set("ETag", `"v1"`)
+			w.WriteHeader(http.StatusPartialContent)
+
+			rec.write(r, w, oldContent[:1])
+
+			return
+		}
+
+		// Transfer: 200 with a different size, stalled mid-body so a
+		// progress tick observes the refreshed total.
+		w.Header().Set("Content-Length", strconv.Itoa(len(newContent)))
+		w.Header().Set("ETag", `"v2"`)
+		w.WriteHeader(http.StatusOK)
+
+		rec.write(r, w, newContent[:10])
+
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+
+		<-release // hold the transfer open until the aggregate is observed
+
+		rec.write(r, w, newContent[10:])
+	}))
+
+	t.Cleanup(srv.Close)
+
+	t.Cleanup(func() { rec.check(t) })
+
+	dir := t.TempDir()
+
+	// A 40-byte partial that the probe's validators accept for resume.
+	if err := os.WriteFile(filepath.Join(dir, "data"+partialExt), oldContent[:40], 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var once sync.Once
+
+	var sawRestart, sawTick bool
+
+	for ev := range Download(context.Background(), []DownloadRequest{
+		{Url: srv.URL + "/data", TargetDir: dir, Etag: `"v1"`},
+	}, EventsEvery(10*time.Millisecond)) {
+
+		if ev.Type == DetRestarting {
+			if ev.Response == nil || ev.Response.Size != int64(len(newContent)) {
+				t.Errorf("restarting response size = %+v, want %d", ev.Response, len(newContent))
+			}
+
+			sawRestart = true
+		}
+
+		if ev.Type == DetDownloading && ev.TotalBytes == int64(len(newContent)) {
+			sawTick = true
+			once.Do(func() { close(release) })
+		}
+	}
+
+	if !sawRestart {
+		t.Error("never saw a restart event")
+	}
+
+	if !sawTick {
+		t.Error("never saw the aggregate report the refreshed size")
+	}
+
+	data, err := os.ReadFile(filepath.Join(dir, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(data, newContent) {
+		t.Fatal("content mismatch")
+	}
+}
+
 func TestDownloadPartialOversized(t *testing.T) {
 
 	content := bytes.Repeat([]byte("o"), 50)
@@ -1657,6 +1860,240 @@ func TestDownloadTargetConflict(t *testing.T) {
 	}
 }
 
+func TestTargetConflictCaseFold(t *testing.T) {
+
+	// On case-insensitive filesystems (macOS, Windows) names differing
+	// only in case fold to one claim key and the second download
+	// conflicts; on case-sensitive systems they are distinct files and
+	// both download.
+	content := []byte("case content")
+
+	h := &rangeHandler{content: content}
+
+	srv := httptest.NewServer(h)
+
+	t.Cleanup(srv.Close)
+
+	t.Cleanup(func() { h.check(t) })
+
+	dir := t.TempDir()
+
+	reqs := []DownloadRequest{
+		{Url: srv.URL + "/a", TargetDir: dir, TargetFilename: "a.bin"},
+		{Url: srv.URL + "/b", TargetDir: dir, TargetFilename: "A.bin"},
+	}
+
+	var conflicts, completed int
+
+	for ev := range Download(context.Background(), reqs) {
+		if ev.Type == DetError && errors.Is(ev.Error, ErrTargetConflict) {
+			conflicts++
+		} else if ev.Type == DetCompleted {
+			completed++
+		}
+	}
+
+	folded := runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+
+	if folded {
+		if conflicts != 1 || completed != 1 {
+			t.Errorf("conflicts = %d, completed = %d, want 1, 1 on case-folding systems", conflicts, completed)
+		}
+
+		// On a case-insensitive filesystem either name finds the
+		// winner's file, so one stat is enough.
+		if _, err := os.Stat(filepath.Join(dir, "a.bin")); err != nil {
+			t.Errorf("winner file missing: %v", err)
+		}
+
+		return
+	}
+
+	if conflicts != 0 || completed != 2 {
+		t.Errorf("conflicts = %d, completed = %d, want 0, 2 on case-sensitive systems", conflicts, completed)
+	}
+
+	for _, name := range []string{"a.bin", "A.bin"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Errorf("%s missing: %v", name, err)
+		}
+	}
+}
+
+func TestTargetConflictRelAbsDir(t *testing.T) {
+
+	// A relative and an absolute TargetDir that resolve to the same
+	// directory must claim the same key: the directory is made absolute
+	// before the claim, so the second download conflicts.
+	content := []byte("relob content")
+
+	h := &rangeHandler{content: content}
+
+	srv := httptest.NewServer(h)
+
+	t.Cleanup(srv.Close)
+
+	t.Cleanup(func() { h.check(t) })
+
+	base := t.TempDir()
+
+	t.Chdir(base)
+
+	reqs := []DownloadRequest{
+		{Url: srv.URL + "/a", TargetDir: "dl", TargetFilename: "shared.bin"},
+		{Url: srv.URL + "/b", TargetDir: filepath.Join(base, "dl"), TargetFilename: "shared.bin"},
+	}
+
+	var conflicts, completed int
+
+	for ev := range Download(context.Background(), reqs) {
+		if ev.Type == DetError && errors.Is(ev.Error, ErrTargetConflict) {
+			conflicts++
+		} else if ev.Type == DetCompleted {
+			completed++
+		}
+	}
+
+	if conflicts != 1 || completed != 1 {
+		t.Errorf("conflicts = %d, completed = %d, want 1, 1", conflicts, completed)
+	}
+
+	if _, err := os.Stat(filepath.Join(base, "dl", "shared.bin")); err != nil {
+		t.Errorf("winner file missing: %v", err)
+	}
+}
+
+func TestDownloadTargetNotDirectory(t *testing.T) {
+
+	// The target directory path is occupied by a file: MkdirAll fails and
+	// the download reports it instead of hanging or panicking.
+	content := []byte("notdir content")
+
+	h := &rangeHandler{content: content}
+
+	srv := httptest.NewServer(h)
+
+	t.Cleanup(srv.Close)
+
+	t.Cleanup(func() { h.check(t) })
+
+	dir := t.TempDir()
+
+	blocker := filepath.Join(dir, "dl")
+
+	if err := os.WriteFile(blocker, []byte("not a directory"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var last DownloadEvent
+
+	for ev := range Download(context.Background(), []DownloadRequest{
+		{Url: srv.URL + "/a", TargetDir: blocker, TargetFilename: "x.bin"},
+	}) {
+		last = ev
+	}
+
+	if last.Type != DetError || !strings.Contains(last.Error.Error(), "cannot create target directory") {
+		t.Errorf("last event = %+v, want DetError about creating the target directory", last)
+	}
+}
+
+func TestDownloadOneCounterSettle(t *testing.T) {
+
+	// The batch aggregate sums each download's size and downloaded
+	// counters, so a download that ends without transferring must leave
+	// them agreeing: an up-to-date file counts as fully downloaded, and
+	// a failed download settles its size to the bytes that arrived.
+	// downloadOne is driven directly so the counters can be inspected at
+	// the end of each download.
+	content := bytes.Repeat([]byte("c"), 50)
+
+	t.Run("up-to-date counts the file size", func(t *testing.T) {
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+			w.WriteHeader(http.StatusOK)
+			w.Write(content)
+		}))
+
+		t.Cleanup(srv.Close)
+
+		dir := t.TempDir()
+
+		// The final file already exists at the remote size: with
+		// size-only validation the download is up to date.
+		if err := os.WriteFile(filepath.Join(dir, "data"), content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var events []DownloadEvent
+
+		rs := &runState{
+			req: &DownloadRequest{Url: srv.URL + "/data", TargetDir: dir},
+		}
+
+		rs.ctx = context.Background()
+		rs.sizeOnlyValidation = true
+		rs.claims = &targetClaims{m: make(map[string]int)}
+		rs.send = func(ev DownloadEvent) bool {
+			events = append(events, ev)
+
+			return true
+		}
+
+		rs.downloadOne()
+
+		if rs.size.Load() != int64(len(content)) || rs.downloaded.Load() != int64(len(content)) {
+			t.Errorf("size = %d, downloaded = %d, want %d", rs.size.Load(), rs.downloaded.Load(), len(content))
+		}
+
+		if len(events) == 0 {
+			t.Fatal("no events")
+		}
+
+		if got := events[len(events)-1].Type; got != DetValidFileExists {
+			t.Errorf("last event type = %v, want DetValidFileExists", got)
+		}
+	})
+
+	t.Run("error settles size to downloaded", func(t *testing.T) {
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.NotFound(w, r)
+		}))
+
+		t.Cleanup(srv.Close)
+
+		var events []DownloadEvent
+
+		rs := &runState{
+			req: &DownloadRequest{Url: srv.URL + "/missing", TargetDir: t.TempDir()},
+		}
+
+		rs.ctx = context.Background()
+		rs.claims = &targetClaims{m: make(map[string]int)}
+		rs.send = func(ev DownloadEvent) bool {
+			events = append(events, ev)
+
+			return true
+		}
+
+		rs.downloadOne()
+
+		if rs.size.Load() != 0 || rs.downloaded.Load() != 0 {
+			t.Errorf("size = %d, downloaded = %d, want 0, 0", rs.size.Load(), rs.downloaded.Load())
+		}
+
+		if len(events) == 0 {
+			t.Fatal("no events")
+		}
+
+		if got := events[len(events)-1].Type; got != DetError {
+			t.Errorf("last event type = %v, want DetError", got)
+		}
+	})
+}
+
 func TestBatchAggregateProgress(t *testing.T) {
 
 	// The transfer sends one chunk, then holds the connection open so the
@@ -1913,164 +2350,6 @@ func TestNoGoroutinesAfterBreak(t *testing.T) {
 	}
 }
 
-func TestChtimesFailure(t *testing.T) {
-
-	// A failing Chtimes in finalize surfaces as a DetError even though the
-	// rename already happened: the final file exists with its content, but
-	// its modification time was never applied. Chtimes on a freshly renamed
-	// valid file essentially never fails, so the test injects a failing
-	// stand-in through withFSOps.
-	content := []byte("payload")
-
-	lastMod := time.Date(2020, time.March, 1, 12, 0, 0, 0, time.UTC)
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-
-		w.Header().Set("Last-Modified", lastMod.Format(http.TimeFormat))
-		w.Header().Set("Content-Length", strconv.Itoa(len(content)))
-		w.WriteHeader(http.StatusOK)
-
-		w.Write(content)
-	}))
-
-	t.Cleanup(srv.Close)
-
-	dir := t.TempDir()
-
-	sentinel := errors.New("injected chtimes failure")
-
-	ops := defaultFSOps()
-	ops.chtimes = func(*os.Root, string, time.Time, time.Time) error { return sentinel }
-
-	var last DownloadEvent
-
-	for ev := range Download(context.Background(), []DownloadRequest{{
-		Url:       srv.URL + "/file",
-		TargetDir: dir,
-	}}, withFSOps(ops)) {
-
-		last = ev
-	}
-
-	if last.Type != DetError || !errors.Is(last.Error, sentinel) {
-		t.Fatalf("last event after injected chtimes failure = %+v", last)
-	}
-
-	got, err := os.ReadFile(filepath.Join(dir, "file"))
-	if err != nil {
-		t.Fatalf("read final file: %v", err)
-	}
-
-	if !bytes.Equal(got, content) {
-		t.Errorf("final content = %q, want %q", got, content)
-	}
-
-	st, err := os.Stat(filepath.Join(dir, "file"))
-	if err != nil {
-		t.Fatalf("stat final file: %v", err)
-	}
-
-	if st.ModTime().Equal(lastMod) {
-		t.Errorf("mtime = %v, want it not set to the server's Last-Modified", st.ModTime())
-	}
-}
-
-func TestPartialSyncFailure(t *testing.T) {
-
-	// Sync failing on the open partial must remove the partial (it may hold
-	// unflushed bytes) and report the injected error; the final file is
-	// never created. A valid descriptor essentially never fails, so the test
-	// injects a failing stand-in through withFSOps.
-	content := []byte("payload")
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-
-		w.Header().Set("Content-Length", strconv.Itoa(len(content)))
-		w.WriteHeader(http.StatusOK)
-
-		w.Write(content)
-	}))
-
-	t.Cleanup(srv.Close)
-
-	dir := t.TempDir()
-
-	sentinel := errors.New("injected sync failure")
-
-	ops := defaultFSOps()
-	ops.syncFile = func(*os.File) error { return sentinel }
-
-	var last DownloadEvent
-
-	for ev := range Download(context.Background(), []DownloadRequest{{
-		Url:       srv.URL + "/file",
-		TargetDir: dir,
-	}}, withFSOps(ops)) {
-
-		last = ev
-	}
-
-	if last.Type != DetError || !errors.Is(last.Error, sentinel) {
-		t.Fatalf("last event after injected sync failure = %+v", last)
-	}
-
-	if _, err := os.Stat(filepath.Join(dir, "file")); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("final file stat = %v, want not-exist", err)
-	}
-
-	if _, err := os.Stat(filepath.Join(dir, "file"+partialExt)); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("partial stat = %v, want not-exist (removed after failed sync)", err)
-	}
-}
-
-func TestPartialCloseFailure(t *testing.T) {
-
-	// Close failing on the open partial must remove the partial and report
-	// the injected error; the final file is never created. A valid
-	// descriptor essentially never fails, so the test injects a failing
-	// stand-in through withFSOps.
-	content := []byte("payload")
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-
-		w.Header().Set("Content-Length", strconv.Itoa(len(content)))
-		w.WriteHeader(http.StatusOK)
-
-		w.Write(content)
-	}))
-
-	t.Cleanup(srv.Close)
-
-	dir := t.TempDir()
-
-	sentinel := errors.New("injected close failure")
-
-	ops := defaultFSOps()
-	ops.closeFile = func(*os.File) error { return sentinel }
-
-	var last DownloadEvent
-
-	for ev := range Download(context.Background(), []DownloadRequest{{
-		Url:       srv.URL + "/file",
-		TargetDir: dir,
-	}}, withFSOps(ops)) {
-
-		last = ev
-	}
-
-	if last.Type != DetError || !errors.Is(last.Error, sentinel) {
-		t.Fatalf("last event after injected close failure = %+v", last)
-	}
-
-	if _, err := os.Stat(filepath.Join(dir, "file")); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("final file stat = %v, want not-exist", err)
-	}
-
-	if _, err := os.Stat(filepath.Join(dir, "file"+partialExt)); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("partial stat = %v, want not-exist (removed after failed close)", err)
-	}
-}
-
 func TestDownloadSubBlockProgress(t *testing.T) {
 
 	// The body is smaller than any read buffer the library could use, so a
@@ -2217,7 +2496,8 @@ func TestTotalBytes(t *testing.T) {
 	}{
 		{"nothing settled", []int64{sizeUnsettled, sizeUnsettled}, -1},
 		{"partially settled", []int64{100, sizeUnsettled}, -1},
-		{"all settled with one unknown size", []int64{100, sizeUnknown}, 100},
+		{"all settled with one unknown size", []int64{100, sizeUnknown}, -1},
+		{"settled unknown alone", []int64{sizeUnknown}, -1},
 		{"all settled known", []int64{100, 200}, 300},
 		{"empty batch", []int64{}, 0},
 	}

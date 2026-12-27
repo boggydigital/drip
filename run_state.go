@@ -42,27 +42,6 @@ const (
 // untouched; set Transport.MaxConnsPerHost on them to impose your own limit.
 const defaultMaxConnsPerHost = 6
 
-// fsOps groups the filesystem operations that finalize and transfer depend
-// on. Failure-injection tests replace individual operations per download
-// through withFSOps; production always runs the real implementations
-// returned by defaultFSOps.
-type fsOps struct {
-	chtimes   func(root *os.Root, name string, atime, mtime time.Time) error
-	syncFile  func(f *os.File) error
-	closeFile func(f *os.File) error
-}
-
-// defaultFSOps returns the real filesystem implementations of the seams.
-func defaultFSOps() fsOps {
-	return fsOps{
-		chtimes: func(root *os.Root, name string, atime, mtime time.Time) error {
-			return root.Chtimes(name, atime, mtime)
-		},
-		syncFile:  func(f *os.File) error { return f.Sync() },
-		closeFile: func(f *os.File) error { return f.Close() },
-	}
-}
-
 // finalState is the classification of an existing final file.
 type finalState int
 
@@ -135,6 +114,7 @@ type runState struct {
 	req                *DownloadRequest
 	client             *http.Client
 	resp               *DownloadResponse
+	probeBody          io.ReadCloser
 	suggested          string
 	downloaded         atomic.Int64
 	size               atomic.Int64
@@ -144,7 +124,6 @@ type runState struct {
 	sizeOnlyValidation bool
 	claims             *targetClaims
 	send               func(DownloadEvent) bool
-	fs                 fsOps
 }
 
 // targetClaims records which target files a batch has claimed so two
@@ -190,7 +169,8 @@ func (s *runState) fileName() string {
 // it. It reports false when the file is already claimed.
 func (s *runState) claimTarget() bool {
 
-	key := strings.ToLower(filepath.Join(s.dir, s.fileName()))
+	key := filepath.Join(s.dir, s.fileName())
+	key = strings.ToLower(key)
 
 	s.claims.mu.Lock()
 	defer s.claims.mu.Unlock()
@@ -218,13 +198,22 @@ func (s *runState) emit(typ DownloadEventType, downloaded int64, err error) bool
 	})
 }
 
+// fail reports err as the download's terminal event and settles the size to
+// the bytes downloaded so far, so the batch aggregate counts only what
+// actually arrived for a failed download.
+func (s *runState) fail(err error) {
+	s.size.Store(s.downloaded.Load())
+
+	s.emit(DetError, s.downloaded.Load(), err)
+}
+
 // downloadOne executes the eight stages of one download within a batch.
 func (s *runState) downloadOne() {
 
 	// Stage 1: prepare the directory and open it as the run's root.
 	root, dir, err := prepareRoot(s.req)
 	if err != nil {
-		s.emit(DetError, 0, err)
+		s.fail(err)
 		return
 	}
 
@@ -241,9 +230,18 @@ func (s *runState) downloadOne() {
 
 	resp, err := s.probe()
 	if err != nil {
-		s.emit(DetError, 0, err)
+		s.fail(err)
 		return
 	}
+
+	// The probe may have left the 200 body open for transfer to stream
+	// (the server ignored the Range header). It only does so on success,
+	// so registering here closes it on every path that does not consume it.
+	defer func() {
+		if s.probeBody != nil {
+			s.probeBody.Close() // read-only body; nothing to check.
+		}
+	}()
 
 	s.resp = resp
 	s.size.Store(s.totalBytes())
@@ -251,14 +249,14 @@ func (s *runState) downloadOne() {
 	// Stage 3: the file name must resolve to a bare local name; fail before
 	// transferring when nothing usable was found.
 	if fn := s.fileName(); !isBareName(fn) {
-		s.emit(DetError, 0, ErrNameUnresolved)
+		s.fail(ErrNameUnresolved)
 		return
 	}
 
 	// Claim the resolved target so a second download in the batch that
 	// resolves to the same file is reported instead of racing it.
 	if !s.claimTarget() {
-		s.emit(DetError, 0, ErrTargetConflict)
+		s.fail(ErrTargetConflict)
 		return
 	}
 
@@ -269,15 +267,19 @@ func (s *runState) downloadOne() {
 	// Stage 4+5: inspect local files and decide the action.
 	act, offset, err := s.decide()
 	if err != nil {
-		s.emit(DetError, 0, err)
+		s.fail(err)
 		return
 	}
 
 	switch act {
 	case actionUpToDate:
+		// The file is already complete: count its size as downloaded so
+		// the batch totals agree once every download has ended.
+		s.downloaded.Store(offset)
 		s.emit(DetValidFileExists, offset, nil)
 		return
 	case actionExistsUnverified:
+		s.downloaded.Store(offset)
 		s.emit(DetExistsUnverified, offset, nil)
 		return
 	}
@@ -297,7 +299,7 @@ func (s *runState) downloadOne() {
 
 	stop, err := s.transfer(offset)
 	if err != nil {
-		s.emit(DetError, s.downloaded.Load(), err)
+		s.fail(err)
 		return
 	}
 
@@ -307,13 +309,13 @@ func (s *runState) downloadOne() {
 
 	// Stage 7: verify size.
 	if err := s.verifySize(s.resp.Size); err != nil {
-		s.emit(DetError, s.downloaded.Load(), err)
+		s.fail(err)
 		return
 	}
 
 	// Stage 8: finalize.
 	if err := s.finalize(); err != nil {
-		s.emit(DetError, s.downloaded.Load(), err)
+		s.fail(err)
 		return
 	}
 
@@ -321,7 +323,7 @@ func (s *runState) downloadOne() {
 	if downloaded < 0 {
 		st, err := s.root.Stat(s.fileName())
 		if err != nil {
-			s.emit(DetError, s.downloaded.Load(), fmt.Errorf("drip: cannot stat final file: %w", err))
+			s.fail(fmt.Errorf("drip: cannot stat final file: %w", err))
 			return
 		}
 
@@ -355,9 +357,16 @@ func (s *runState) probe() (*DownloadResponse, error) {
 		return nil, fmt.Errorf("drip: probe request failed: %w", err)
 	}
 
-	defer resp.Body.Close() // read-only body; nothing to return.
-
 	out := &DownloadResponse{Size: -1, Url: resp.Request.URL.String()}
+
+	if resp.StatusCode == http.StatusOK {
+		// The server ignored the Range header: the body is the whole
+		// file. Transfer streams it instead of issuing a second request;
+		// downloadOne closes it on every path that does not consume it.
+		s.probeBody = resp.Body
+	} else {
+		defer resp.Body.Close() // read-only body; nothing to return.
+	}
 
 	switch resp.StatusCode {
 	case http.StatusOK:
@@ -500,18 +509,24 @@ func (s *runState) transfer(offset int64) (stop bool, err error) {
 		return false, fmt.Errorf("drip: cannot open partial file: %w", err)
 	}
 
+	// dropPartial marks the partial for removal even when Sync and Close
+	// succeed: the bad-range path sets it because the partial holds bytes
+	// from the wrong offset. Removal happens after the close so it also
+	// works on Windows, where removing an open file fails.
+	dropPartial := false
+
 	defer func() {
-		serr := s.fs.syncFile(temp)
+		serr := temp.Sync()
 
-		cerr := s.fs.closeFile(temp)
+		cerr := temp.Close()
 
-		if serr == nil && cerr == nil {
+		if serr == nil && cerr == nil && !dropPartial {
 			return
 		}
 
-		// Sync or close failed, so the partial may hold unflushed bytes.
-		// Remove it so a later run cannot resume from them, then report
-		// unless the consumer already left the sequence.
+		// Sync or close failed, or the partial must go: remove it so a
+		// later run cannot resume from unflushed or wrong-offset bytes,
+		// then report unless the consumer already left the sequence.
 		werr := errors.Join(serr, cerr)
 
 		if rerr := s.root.Remove(s.fileName() + partialExt); rerr != nil {
@@ -522,6 +537,23 @@ func (s *runState) transfer(offset int64) (stop bool, err error) {
 			err = errors.Join(err, werr)
 		}
 	}()
+
+	// The probe already fetched the whole file (the server ignored the
+	// Range header), so there is nothing to request: stream the probe
+	// body into the partial. A 200 probe implies a fresh download —
+	// partialResumable requires range support — so the offset is 0; the
+	// check keeps the branch honest if that ever changes.
+	if s.probeBody != nil && offset == 0 {
+		if _, err := io.Copy(countingWriter{w: temp, n: &s.downloaded}, s.probeBody); err != nil {
+			if s.ctx.Err() != nil {
+				return false, ErrCancelled
+			}
+
+			return false, fmt.Errorf("drip: transfer failed: %w", err)
+		}
+
+		return false, nil
+	}
 
 	httpReq, err := http.NewRequestWithContext(s.ctx, http.MethodGet, s.req.Url, http.NoBody)
 	if err != nil {
@@ -555,12 +587,11 @@ func (s *runState) transfer(offset int64) (stop bool, err error) {
 	case http.StatusPartialContent:
 		start, ok := contentRangeStart(resp.Header.Get("Content-Range"))
 		if !ok || start != offset {
-			err := fmt.Errorf("%w: 206 Content-Range start %d (ok %v), want %d", ErrBadRange, start, ok, offset)
-			if rerr := s.root.Remove(s.fileName() + partialExt); rerr != nil {
-				err = errors.Join(err, fmt.Errorf("drip: cannot remove partial: %w", rerr))
-			}
+			// The partial holds bytes from the wrong offset: flag it for
+			// removal in the deferred cleanup, after the close.
+			dropPartial = true
 
-			return false, err
+			return false, fmt.Errorf("%w: 206 Content-Range start %d (ok %v), want %d", ErrBadRange, start, ok, offset)
 		}
 
 		// 206 at the requested offset: append to the partial.
@@ -576,6 +607,9 @@ func (s *runState) transfer(offset int64) (stop bool, err error) {
 			offset = 0
 			s.downloaded.Store(0)
 			s.resp = refreshFacts(s.resp, resp)
+
+			// The refreshed size feeds the batch aggregate.
+			s.size.Store(s.totalBytes())
 
 			if !s.emit(DetRestarting, 0, nil) {
 				return true, nil
@@ -632,7 +666,7 @@ func (s *runState) finalize() error {
 	}
 
 	if !s.resp.LastModified.IsZero() {
-		if err := s.fs.chtimes(s.root, s.fileName(), s.resp.LastModified, s.resp.LastModified); err != nil {
+		if err := s.root.Chtimes(s.fileName(), s.resp.LastModified, s.resp.LastModified); err != nil {
 			return fmt.Errorf("drip: cannot set modification time: %w", err)
 		}
 	}
@@ -700,6 +734,15 @@ func prepareRoot(req *DownloadRequest) (*os.Root, string, error) {
 
 		dir = wd
 	}
+
+	// An absolute directory makes the claim key and the error messages
+	// agree no matter how the caller spelled TargetDir.
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, "", fmt.Errorf("drip: cannot resolve target directory %q: %w", dir, err)
+	}
+
+	dir = absDir
 
 	if err := os.MkdirAll(dir, dirMode); err != nil {
 		return nil, "", fmt.Errorf("drip: cannot create target directory %q: %w", dir, err)
