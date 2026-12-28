@@ -59,12 +59,22 @@
 // own DetError. Concurrent runs on the same target are not supported; callers
 // must serialize them.
 //
-// The library prints nothing and reports all state through events and errors.
+// # Logging
+//
+// drip logs lifecycle and per-operation detail at Debug level through the
+// default slog logger. It prints nothing: every state and error is reported
+// through events and return values whether or not anything is logged, and
+// logging never replaces a returned error or an emitted event. drip never
+// configures or enables logging — the application owns that decision and
+// sets the default logger however it wants (for example a log file). Debug
+// records are silent under the default logger until the application
+// enables them.
 package drip
 
 import (
 	"context"
 	"iter"
+	"log/slog"
 	"runtime"
 	"sync"
 	"time"
@@ -196,6 +206,8 @@ func Download(ctx context.Context, reqs []DownloadRequest, opts ...DownloadOptio
 			return // every request was invalid; nothing to run
 		}
 
+		slog.Debug("drip: batch start", "requests", numValid)
+
 		// The batch runs under a cancellable context so a consumer break
 		// stops every download. Cleanup cancels first, then waits for
 		// every download goroutine, so the sequence never returns while a
@@ -270,7 +282,7 @@ func Download(ctx context.Context, reqs []DownloadRequest, opts ...DownloadOptio
 						// Cancelled before starting: report like any
 						// cancelled download so every download still emits
 						// its terminal event.
-						rs.end(DetError, 0, ErrCancelled)
+						rs.fail(ErrCancelled)
 					} else {
 						rs.downloadOne()
 					}

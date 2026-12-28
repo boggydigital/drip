@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"net/url"
@@ -215,6 +216,7 @@ func (s *runState) end(typ DownloadEventType, n int64, err error) {
 // the bytes downloaded so far, so the batch aggregate counts only what
 // actually arrived for a failed download.
 func (s *runState) fail(err error) {
+	slog.Debug("drip: failed", "url", s.req.Url, "err", err)
 	s.end(DetError, s.downloaded.Load(), err)
 }
 
@@ -256,6 +258,7 @@ func (s *runState) downloadOne() {
 
 	s.resp = resp
 	s.size.Store(s.totalBytes())
+	slog.Debug("drip: probe", "url", s.req.Url, "size", resp.Size, "range", resp.rangeSupported)
 
 	// Stage 3: the file name must resolve to a bare local name; fail before
 	// transferring when nothing usable was found.
@@ -286,9 +289,11 @@ func (s *runState) downloadOne() {
 	case actionUpToDate:
 		// The file is already complete: count its size as downloaded so
 		// the batch totals agree once every download has ended.
+		slog.Debug("drip: valid file exists", "url", s.req.Url, "size", offset)
 		s.end(DetValidFileExists, offset, nil)
 		return
 	case actionExistsUnverified:
+		slog.Debug("drip: exists unverified", "url", s.req.Url, "size", offset)
 		s.end(DetExistsUnverified, offset, nil)
 		return
 	}
@@ -339,6 +344,7 @@ func (s *runState) downloadOne() {
 		downloaded = st.Size()
 	}
 
+	slog.Debug("drip: completed", "url", s.req.Url, "size", downloaded)
 	s.end(DetCompleted, downloaded, nil)
 }
 
@@ -611,6 +617,7 @@ func (s *runState) transfer(offset int64) (stop bool, err error) {
 				// The refreshed size feeds the batch aggregate.
 				s.size.Store(s.totalBytes())
 
+				slog.Debug("drip: restart", "url", s.req.Url, "size", s.resp.Size)
 				if !s.emit(DetRestarting, 0, nil) {
 					return true, nil
 				}
